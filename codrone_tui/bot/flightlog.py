@@ -1,13 +1,3 @@
-# The flight recorder: what a real flight did, written as it happens, for calibrate.py to learn from.
-# One JSON object per line in logs/flights/flight-<date>.jsonl:
-#   header   when, which backend, what the bot believed (speed, coast) and its settings
-#   sample   a telemetry sample (the app's 5 Hz poller): the drone's own position, front/bottom range, yaw, state
-#   leg      one creep (Navigator._creep): stick, start/sync/rest positions with times, when the sticks centred, why
-#   turn     one turn: the angle asked for, start and end time
-#   note     anything the pilot adds (`learn note it touched the wall`)
-# Every time in a flight file comes from the same clock (time.monotonic in the app, the virtual clock in a
-# simulated flight), so calibration only ever compares times within one file.
-
 from __future__ import annotations
 
 import json
