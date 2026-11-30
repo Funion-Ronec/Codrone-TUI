@@ -3,7 +3,7 @@
 # systemd user service. Run it again after changing the bot's code. Needs ssh to the host with a key (no password
 # prompts), and Python 3.11+ there; nothing gets installed.
 #
-#   scripts/deploy-trainer.sh [ssh-host] [port]          default: bebian 8765
+#   scripts/deploy-trainer.sh [ssh-host] [port] 
 #
 # First time it also makes the token the app and the trainer share: it goes into this computer's
 # ~/.config/codrone-tui/keys.toml (`trainer`) and the host's ~/codrone-trainer/token.env, both private (0600),
