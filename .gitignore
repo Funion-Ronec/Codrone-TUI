@@ -1,0 +1,10 @@
+# this computer's own settings (see documentation.txt)
+config.toml
+
+# what the app writes as it runs: command and bot logs, recorded flights, learned.json, live.json
+logs/
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/

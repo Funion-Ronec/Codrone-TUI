@@ -485,3 +485,58 @@ def test_explore_top_height_in_plans_and_commands():
     bad = Step.from_dict({"op": "explore", "seconds": 20, "z_cm": 400})
     assert validate_plan([Step("takeoff"), bad, Step("land")], FIELD, BotSettings())[0]
     assert "different heights" in system_prompt(FIELD, BotSettings())
+
+
+
+def _http(answer):
+    # a tiny server that hands every GET/POST to answer(handler)
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            answer(self)
+
+        do_POST = do_GET
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+@pytest.mark.parametrize("client, code", [("openai", 302), ("openai", 307), ("anthropic", 302)])
+def test_an_api_key_never_follows_a_redirect(client, code):
+    """urllib copies every header (the key too) onto wherever a redirect points, http:// included: an API that
+    redirects is an error, and the key never leaves for the other address."""
+    seen = []
+
+    def elsewhere(h):
+        seen.append({k.lower(): v for k, v in h.headers.items()})
+        body = b'{"data": []}'
+        h.send_response(200)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(body)))
+        h.end_headers()
+        h.wfile.write(body)
+
+    other, other_url = _http(elsewhere)
+
+    def moved(h):
+        h.rfile.read(int(h.headers.get("Content-Length") or 0))
+        h.send_response(code)
+        h.send_header("Location", other_url + h.path)
+        h.send_header("Content-Length", "0")
+        h.end_headers()
+
+    api_srv, api_url = _http(moved)
+    try:
+        if client == "openai":
+            with pytest.raises(LlmError, match="redirect"):
+                OpenAIClient(api_url, "m", SECRET, 5).models()
+        else:
+            with pytest.raises(LlmError, match="redirect"):
+                AnthropicClient(api_url, "m", SECRET, 5).chat_json([{"role": "user", "content": "x"}], {})
+    finally:
+        api_srv.shutdown()
+        other.shutdown()
+    assert seen == []

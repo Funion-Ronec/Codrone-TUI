@@ -42,6 +42,8 @@ class BotContext(RoutineContext):
         self.settings = settings or BotSettings()
         self.guard = bool(guard) and backend.has(Cap.RANGE)  # nothing to guard with on a backend without one
         self.nav = navigator or Navigator(backend, executor, self.field, self.settings, log=self.log)
+        if navigator is None:
+            self.nav.clock = clock  # the flight recorder's leg and turn times: virtual in a simulated flight
         self._in_gate = False
 
     def through(self, name: str, *args, **kwargs):

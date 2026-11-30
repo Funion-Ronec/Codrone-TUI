@@ -149,6 +149,11 @@ class FakeEduDrone:
 
     def sendRequest(self, device, kind):
         self.sent.append(kind)
+        # a reply: the vendor's receive thread refreshes that array, timestamp first
+        attr = {"State": "state_data", "Position": "position_data", "Range": "range_data", "Motion": "motion_data",
+                "RawFlow": "flow_data", "Altitude": "altitude_data"}.get(getattr(kind, "name", ""))
+        if attr:
+            getattr(self, attr)[0] += 1
 
     def isOpen(self):
         return not self.closed
@@ -158,6 +163,13 @@ class FakeEduDrone:
 
     def takeoff(self):
         pass
+
+    def reset_move_values(self, attempts=3):
+        self.sent.append("reset_move")
+
+    def sendTakeOff(self):
+        self.sent.append("takeoff")
+        self.state_data[2] = self.lib.ModeFlight.TakeOff
 
     def land(self):
         pass
@@ -229,6 +241,13 @@ def test_edu_connect_ok_caches_firmware(edu):
     assert edu.info()["drone fw"] == "1.2.3" and edu.info()["controller fw"] == "4.5.6"
 
 
+def test_edu_connect_forgets_the_last_flights_position_origin(edu):
+    edu.connect()
+    edu._xy_origin = (10.0, 20.0, 0.0)  # where the last flight took off, in the drone's own frame
+    edu.connect()
+    assert edu.pose_xy() is None and edu.pose_heading() is None
+
+
 def test_edu_system_exit_becomes_backend_error(edu):
     FakeEduDrone.mode = "exit"
     with pytest.raises(BackendError, match="could not open"):
@@ -261,6 +280,7 @@ def test_edu_telemetry_unit_conversion(edu, monkeypatch):
 def test_edu_takeoff_takes_hover_height_from_the_range_sensor(edu, monkeypatch):
     """Otherwise pose.z stays 0 and a routine's goto(z=80) would climb a further 80 cm."""
     monkeypatch.setattr("codrone_tui.backend.edu.time.sleep", lambda s: None)
+    monkeypatch.setattr("codrone_tui.backend.edu.TAKEOFF_SETTLE_S", 0.0)
     edu.connect()
     edu._drone.range_data[2] = 900
     edu.takeoff()

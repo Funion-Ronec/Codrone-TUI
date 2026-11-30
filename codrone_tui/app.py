@@ -210,6 +210,8 @@ class CodroneApp(App):
         self.errors_seen = 0
 
         self.executor = FlightExecutor(self._on_job_event)
+        # a stop request (esc, ctrl+l, ctrl+x) also ends the backend's own waits: hover, move pacing, takeoff
+        backend.bind_stop_event(self.executor.stop_event)
         self.poller = TelemetryPoller(
             backend, hz=float(self.cfg["ui"].get("poll_hz", 5.0)),
             on_sample=lambda t: self.ui(self.on_telemetry, t),
@@ -300,6 +302,12 @@ class CodroneApp(App):
             self.refresh_sidebar()
         except Exception as exc:  # noqa: BLE001
             self.console_write(f"bot features unavailable: {type(exc).__name__}: {exc}", "warn")
+        # what the app is doing, a few times a second, for the dashboard (python3 -m codrone_tui.dashboard)
+        from . import commands
+        from .live_status import LIVE_NAME, LiveStatus
+
+        self.live_status = LiveStatus(self, commands.LOG_DIR / LIVE_NAME)
+        self.poller.listeners.append(self.live_status.on_sample)
 
         self.apply_layout(self._layout)
         self.set_interval(0.25, self._tick)
@@ -637,6 +645,8 @@ class CodroneApp(App):
         if self.pilot is not None:
             self.pilot.ctl.stop()
         self.poller.stop()
+        if self.bot is not None:
+            self.bot.learn.close()
         self.executor.shutdown()
         try:
             self.backend.disconnect()

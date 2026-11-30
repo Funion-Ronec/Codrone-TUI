@@ -11,7 +11,7 @@ from typing import Iterable
 from ..backend.base import Telemetry
 
 # just our team default, NOT a RECF number. manual (2.1.2) only says a low battery drone cant launch, no percent given
-DEFAULT_MIN_BATTERY = 40
+DEFAULT_MIN_BATTERY = 35
 
 
 @dataclass(frozen=True)

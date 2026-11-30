@@ -1,7 +1,8 @@
 # The bot's shell commands: obstacle-aware flying (nav, ahead, approach, scan, face, through, landon) and
 # plain-English plans (ask, plan), live mode (the model writes guidance, the flight algorithm flies it), the
 # algorithm's behaviours (explore, home, landspot), the language model and its API key (llm), the phone camera,
-# plus `avoid` to give the ADC missions the same obstacle guard.
+# `avoid` to give the ADC missions the same obstacle guard, and `learn` (real flights recalibrate a drone model the
+# bot is retrained on in simulation: bot/learning.py).
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import commands
 from .adc.field import FieldConfig, load_field
 from .adc.routine import Routine, RoutineContext
 from .backend import Cap
@@ -17,16 +19,23 @@ from .bot import BotContext, BotSettings, Navigator, Plan, TextPlanner, compile_
 from .bot.camera import Camera, CameraError, safe_url
 from .bot import behaviours
 from .bot.guided import GuidedRun
+from .bot.learning import FLIGHTS_NAME, Learner
 from .bot.llm import API_PROVIDERS, DEFAULT_KEY_ENV, PROVIDERS, KeyStore, LlmError, make_client, mask, model_for
 from .bot.ollama import OllamaError
 from .bot.procedure import GATE_KINDS, MIN_APPROACH_CM, Step
+from .bot.trainer_client import TOKEN_ENV, TrainerClient
 from .commands import Command, Shell, UsageError, num
 from .screens import SecretScreen
 from .widgets.panels import SideItem
 
 
+LEARN_USAGE = ("learn [status|train [rounds]|stop|sync|constant on|off|auto on|off|note <text>|calibrate <file>|flights|"
+               "reset]")
+
+
 def attach(app) -> None:
-    settings, problems = BotSettings.from_config(app.cfg.get("bot"))
+    section = app.cfg.get("bot")
+    settings, problems = BotSettings.from_config(section)
     app.bot = BotController(
         app.shell,
         settings=settings,
@@ -35,7 +44,10 @@ def attach(app) -> None:
         field_path=app.field_path,
         ask_secret=lambda title, lines, label, done: app.push_screen(SecretScreen(title, lines, label), done),
         run_ui=app.ui,
+        learn_dir=commands.LOG_DIR,
+        explicit=set(section) if isinstance(section, dict) else set(),
     )
+    app.poller.listeners.append(app.bot.learn.on_sample)  # real flights are recorded from the poller's samples
     for p in problems:
         app.console_write(f"config [bot]: {p}", "warn")
     if settings.guard_missions:
@@ -56,6 +68,9 @@ class BotController:
         keys: KeyStore | None = None,
         ask_secret: Callable[..., object] | None = None,
         run_ui: Callable[..., object] | None = None,
+        learn_dir: Path | None = None,
+        explicit: set[str] | None = None,
+        learn_budget: dict | None = None,
     ) -> None:
         self.shell = shell
         self.settings = settings or BotSettings()
@@ -75,7 +90,22 @@ class BotController:
         self.guarding = False
         self._planning = False
         self._lock = threading.Lock()
+        # learn_dir None (tests, embedding): learning works in memory and records nothing
+        self.learn = Learner(settings=self.settings, backend=lambda: self.shell.backend, out=self.out,
+                             directory=learn_dir, explicit=explicit or set(), field=lambda: self.field,
+                             background=background, busy=lambda: self.executor.busy, train_budget=learn_budget,
+                             remote=self._trainer())
         self._register(shell)
+
+    def _trainer(self) -> TrainerClient | None:
+        # config.toml [bot] trainer_url: the calibrating and training happen there, not on this computer
+        if not self.settings.trainer_url:
+            return None
+        token, _ = self.keys.lookup("trainer", TOKEN_ENV)
+        if not token:
+            self.out(f"learning: trainer_url is set but there's no token for it (keys.toml `trainer = \"...\"` "
+                     f"or ${TOKEN_ENV}); the trainer will refuse the flights", "warn")
+        return TrainerClient(self.settings.trainer_url, token or "")
 
     # wiring ----------------------------------------------------------------------------------------------
 
@@ -104,7 +134,9 @@ class BotController:
 
     def mission_context(self, *args, **kwargs) -> BotContext:
         # context factory for AdcController: missions and plans fly with the obstacle guard
-        return BotContext(*args, settings=self.settings, guard=True, **kwargs)
+        ctx = BotContext(*args, settings=self.settings, guard=True, **kwargs)
+        self.learn.attach(ctx.nav)
+        return ctx
 
     def set_guard(self, on: bool) -> None:
         adc = self._adc_fn()
@@ -120,7 +152,7 @@ class BotController:
             SideItem("ask…", "ask ", True, "say it"), SideItem("plan", "plan show"), SideItem("plan run", "plan run"),
             SideItem("scan", "scan"), SideItem("ahead…", "ahead ", True, "cm"),
             SideItem("approach…", "approach ", True, "cm"), SideItem("nav…", "nav ", True, "x y"),
-            SideItem("llm status", "llm status"), SideItem("llm key", "llm key"),
+            SideItem("llm status", "llm status"), SideItem("llm key", "llm key"), SideItem("learn", "learn status"),
         ])]
 
     def panel_state(self) -> dict:
@@ -159,11 +191,13 @@ class BotController:
     def _ctx(self) -> BotContext:
         adc = self._adc_fn()
         card = getattr(adc, "scorecard", None)
-        return BotContext(self.backend, self.executor, scorecard=card, field=self.field, log=self._log,
-                          settings=self.settings, guard=True)
+        ctx = BotContext(self.backend, self.executor, scorecard=card, field=self.field, log=self._log,
+                         settings=self.settings, guard=True)
+        self.learn.attach(ctx.nav)
+        return ctx
 
     def _nav(self) -> Navigator:
-        return Navigator(self.backend, self.executor, self.field, self.settings, log=self._log)
+        return self.learn.attach(Navigator(self.backend, self.executor, self.field, self.settings, log=self._log))
 
     # commands --------------------------------------------------------------------------------------------
 
@@ -200,6 +234,8 @@ class BotController:
                   "a phone camera watching live flights: stills saved with the flight's log", G))
         R(Command("llm", self.h_llm, "llm [status|models|use <model>|provider <name>|key [clear]]",
                   "the language model: local Ollama or a hosted API with a key", G))
+        R(Command("learn", self.h_learn, LEARN_USAGE,
+                  "real flights recalibrate a drone model; the bot is retrained on it in simulation", G, raw=True))
         sh.extra_completions["plan"] = lambda: ["show", "run", "save", "clear"]
         sh.extra_completions["through"] = lambda: sorted(n for n, el in self.field.elements.items() if el.kind in GATE_KINDS)
         sh.extra_completions["landon"] = lambda: ["pad", "bullseye", "cube"]
@@ -207,6 +243,8 @@ class BotController:
         sh.extra_completions["avoid"] = lambda: ["on", "off"]
         sh.extra_completions["llm"] = lambda: ["status", "models", "use", "provider", "key"]
         sh.extra_completions["live"] = lambda: ["stop"]
+        sh.extra_completions["learn"] = lambda: ["status", "train", "stop", "sync", "constant", "auto", "note",
+                                                 "calibrate", "flights", "reset"]
 
     def _element(self, word: str):
         f = self.field
@@ -406,7 +444,9 @@ class BotController:
 
         def work() -> None:
             b.pose.reset()
-            routine.fn(BotContext(b, self.executor, field=self.field, log=self._log, settings=self.settings))
+            ctx = BotContext(b, self.executor, field=self.field, log=self._log, settings=self.settings)
+            self.learn.attach(ctx.nav)
+            routine.fn(ctx)
             self.out(f"■ {routine.name} finished", "ok")
 
         self.shell.fly(routine.name, work)
@@ -522,7 +562,10 @@ class BotController:
         if word.lower() != "test":
             self.out(f"camera: {safe_url(s.camera_url)} · `camera test` grabs one · `camera off`", "info")
             return
-        cam = Camera(s.camera_url, s.camera_timeout_s)
+        try:
+            cam = Camera(s.camera_url, s.camera_timeout_s)
+        except CameraError as exc:
+            raise UsageError(str(exc)) from None
         folder = self.shell.log_path.parent
 
         def work() -> None:
@@ -556,6 +599,81 @@ class BotController:
         state = "ON: missions stop before obstacles and route around them" if self.guarding else \
             "OFF: missions fly by dead reckoning only"
         self.out(f"mission obstacle guard {state}", "ok" if self.guarding else "info")
+
+    def h_learn(self, sh: Shell, pos: list[str], flags: set[str]) -> None:
+        words = (pos[0] if pos else "").split()
+        sub = words[0].lower() if words else "status"
+        rest = " ".join(words[1:])
+        L = self.learn
+        if sub == "status":
+            for line in L.status_lines():
+                self.out(line, "info")
+        elif sub == "train":
+            rounds = int(num(words[1], "rounds", 1, 50)) if len(words) > 1 else None
+            L.start_training(rounds)
+        elif sub == "stop":
+            self.out("learning: stopping the training…" if L.stop_training() else "learning: not training", "info")
+        elif sub == "sync":
+            if L.remote is None:
+                self.out("learning: there's no trainer to sync with (config.toml [bot] trainer_url): this computer "
+                         "trains by itself", "info")
+            else:
+                self.out(f"learning: syncing with the trainer at {L.remote.url}…", "dim")
+                L.sync_now()
+        elif sub == "constant":
+            if rest.lower() not in ("on", "off"):
+                raise UsageError("learn constant on|off")
+            on = rest.lower() == "on"
+            if L.remote is None:
+                self.out("learning: constant training runs on a trainer (config.toml [bot] trainer_url); this computer "
+                         "only trains after a real flight or on `learn train`", "info")
+            elif (r := L.set_constant(on)) is not None:
+                if r.get("continuous"):
+                    self.out(f"learning: constant training on: the trainer at {L.remote.url} trains one run after "
+                             "another on new simulated rooms, and keeps at it across restarts. The app takes what it "
+                             "finds when it starts, after a flight, or on `learn sync`; `learn constant off` or "
+                             "`learn stop` ends it", "ok")
+                else:
+                    self.out("learning: constant training off" + (" (a run already going finishes first; `learn stop` "
+                                                                   "ends it now)" if r.get("training") else ""), "ok")
+        elif sub == "auto":
+            if rest.lower() not in ("on", "off"):
+                raise UsageError("learn auto on|off")
+            L.set_auto(rest.lower() == "on")
+            self.out("learning: " + ("recalibrates and retrains after every real flight" if L.state.auto else
+                                     "auto off: real flights are still recorded; `learn calibrate` and `learn train` "
+                                     "by hand"), "ok")
+        elif sub == "note":
+            if not rest:
+                raise UsageError("learn note <what happened>, e.g. `learn note touched the wall`")
+            if L.note(rest):
+                self.out("learning: noted in the flight's record", "ok")
+            else:
+                self.out("learning: no flight recorded yet to add that to", "warn")
+        elif sub == "calibrate":
+            if not rest:
+                raise UsageError("learn calibrate <flight file> (see `learn flights`)")
+            p = Path(rest).expanduser()
+            if not p.is_absolute() and L.directory is not None and not p.exists():
+                p = L.directory / FLIGHTS_NAME / p
+            if not p.exists():
+                raise UsageError(f"no flight file {rest}")
+            L.calibrate_file(p)  # only a flight record is read or sent (flightlog.is_flight_record)
+        elif sub == "flights":
+            folder = L.directory / FLIGHTS_NAME if L.directory is not None else None
+            files = sorted(folder.glob("flight-*.jsonl")) if folder is not None and folder.exists() else []
+            if not files:
+                self.out("learning: no real flights recorded yet", "info")
+            for f in files[-20:]:
+                mark = "learned" if f.name in L.state.model.flights else "not learned from"
+                self.out(f"  {f.name}  {f.stat().st_size // 1024} kB  ({mark})", "info")
+        elif sub == "reset":
+            if L.reset():
+                self.out("learning: forgot the drone model and the trained settings (the old file is learned.json.bak)"
+                         + ("; the bot flies with the stock defaults once the drone is down" if L.waiting else
+                            "; back to the stock defaults"), "warn")
+        else:
+            raise UsageError(LEARN_USAGE)
 
     def h_llm(self, sh: Shell, pos: list[str], flags: set[str]) -> None:
         s = self.settings

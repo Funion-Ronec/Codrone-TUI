@@ -37,6 +37,10 @@ class MockBackend(DroneBackend):
     def stick_cm_s(self) -> float:  # type: ignore[override]
         return self.speed_cm_s
 
+    def set_belief(self, stick_cm_s: float, coast_s: float) -> None:
+        self.speed_cm_s = float(stick_cm_s)
+        self.coast_s = float(coast_s)
+
     def __init__(self, flavor: str = "edu", time_scale: float = 0.02, speed_cm_s: float = 80.0) -> None:
         super().__init__()
         if flavor not in ("edu", "sim"):
