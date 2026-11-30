@@ -8,11 +8,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .base import BackendError
+from .base import Aborted, BackendError
 
-
-class Aborted(Exception):
-    pass
+__all__ = ["Aborted", "FlightExecutor", "Job"]
 
 
 @dataclass

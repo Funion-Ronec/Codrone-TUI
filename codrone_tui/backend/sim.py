@@ -7,6 +7,7 @@ import threading
 import time
 
 from .base import (
+    Aborted,
     BackendError,
     Cap,
     Direction,
@@ -18,6 +19,8 @@ from .base import (
 DEFAULT_ADDR = ("127.0.0.1", 5000)
 QUERY_TIMEOUT_S = 1.0
 DEFAULT_HOVER_CM = 100.0
+TAKEOFF_S = 1.0  # the library sleeps this long after sending takeoff
+TURN_TIMEOUT_S = 3  # the library's turn_left/turn_right default: the sim gets this long, and we wait it out
 # The simulator answers 1000 cm when its ray hits nothing; the real sensor tops out around 2 m. Anything past this
 # is "no reading", never a height (it once told live mode the drone was 10 m up).
 RANGE_MAX_CM = 400.0
@@ -146,9 +149,25 @@ class SimBackend(DroneBackend):
         time.sleep(max(0.0, seconds))
 
     def takeoff(self) -> None:
-        self._d.takeoff()
+        # The library's takeoff() is send + time.sleep(1); `flying` used to be set True after that even if an
+        # emergency stop (a `land` on the sim) came in during the second.
+        d = self._d
+        estops = self.estops
+        d._send_to_server("takeoff")
         self.flying = True
         self.pose.x = self.pose.y = 0.0
+        try:
+            self._pause(TAKEOFF_S)
+        finally:
+            estopped = self.estops != estops
+            if estopped:
+                self.flying = False
+            else:
+                self._sync_height()
+        if estopped:
+            raise Aborted()
+
+    def _sync_height(self) -> None:
         try:
             z = _range(self._float_query("get_bottom_range"))
             self.pose.z = DEFAULT_HOVER_CM if z is None else z
@@ -162,6 +181,7 @@ class SimBackend(DroneBackend):
         self.pose.z = 0.0
 
     def emergency_stop(self) -> None:
+        self.estops += 1
         self.flying = False
         d = self._drone
         if d is None:
@@ -172,9 +192,13 @@ class SimBackend(DroneBackend):
             pass
 
     def hover(self, seconds: float = 1.0) -> None:
-        self._d.hover(max(0.01, float(seconds)))
+        _ = self._d  # connected?
+        self._pause(max(0.01, float(seconds)))  # the library's hover() only sleeps; the sim holds position
 
     def move(self, direction: Direction, distance_cm: float, speed: float | None = None) -> None:
+        # The library's calls send one message and then sleep through the flight (go, turn) or return at once
+        # (move_*), which this paces. Every wait here is a _pause, so stop and `land -e` don't queue behind it.
+        # The simulator flies a sent command to the end, so the pose counts it before the wait.
         direction = Direction(direction)
         self._need_flying()
         d = self._d
@@ -185,7 +209,7 @@ class SimBackend(DroneBackend):
         if direction in (Direction.UP, Direction.DOWN):
             sign = 1 if direction is Direction.UP else -1
             seconds = dist / self.vertical_cm_per_s
-            d.go(0, 0, 0, sign * 50, seconds)
+            d._send_to_server(f"go,0,0,0,{sign * 50},{seconds}")
         else:
             {
                 Direction.FORWARD: d.move_forward,
@@ -193,16 +217,19 @@ class SimBackend(DroneBackend):
                 Direction.LEFT: d.move_left,
                 Direction.RIGHT: d.move_right,
             }[direction](dist, "cm", spd)
-            self._sleep(dist / (self.cm_per_s * spd))
+            seconds = dist / (self.cm_per_s * spd)
         self.pose.apply_move(direction, dist)
+        self._pause(seconds)
 
     def turn(self, degrees: float) -> None:
         self._need_flying()
         deg = float(degrees)
         if abs(deg) < 1:
             return
-        (self._d.turn_right if deg > 0 else self._d.turn_left)(abs(int(round(deg))))
+        side = "right" if deg > 0 else "left"
+        self._d._send_to_server(f"turn_{side},{abs(int(round(deg)))},{TURN_TIMEOUT_S}")
         self.pose.apply_turn(deg)
+        self._pause(TURN_TIMEOUT_S)
 
     def go(self, roll: int, pitch: int, yaw: int, throttle: int, seconds: float) -> None:
         self._d.go(int(roll), int(pitch), int(yaw), int(throttle), float(seconds))

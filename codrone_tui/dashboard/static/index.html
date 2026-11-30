@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codrone live</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">◆ Codrone <span>live</span></div>
+  <div class="pills">
+    <span class="pill" id="pill-app" title="the Codrone-TUI app (logs/live.json)">app …</span>
+    <span class="pill" id="pill-drone" title="the drone">drone …</span>
+    <span class="pill" id="pill-trainer" title="the trainer service on bebian">trainer …</span>
+    <span class="pill" id="pill-llm" title="Ollama on bebian">LLM …</span>
+    <span class="pill" id="pill-cam" title="the camera">camera …</span>
+  </div>
+  <div class="clock" id="clock"></div>
+</header>
+
+<main>
+  <section class="card" id="map-card">
+    <div class="card-head">
+      <h2>Flight map <small id="map-title">waiting for a flight</small></h2>
+      <div class="tools">
+        <select id="flight-pick" title="which flight to show"><option value="">live</option></select>
+        <button id="zoom-out" title="zoom out">−</button>
+        <button id="zoom-in" title="zoom in">+</button>
+        <button id="zoom-fit" title="fit the flight">fit</button>
+      </div>
+    </div>
+    <div class="map-wrap"><canvas id="map"></canvas>
+      <div class="legend">
+        <span><i class="sw trail"></i>drone's own position</span>
+        <span><i class="sw leg"></i>bot legs</span>
+        <span><i class="sw hit"></i>obstacle seen</span>
+        <span><i class="sw fence"></i>geofence</span>
+      </div>
+    </div>
+    <div class="replay" id="replay" hidden>
+      <button id="play" title="play / pause">▶</button>
+      <input type="range" id="scrub" min="0" max="1000" value="1000">
+      <span id="scrub-t">0.0 s</span>
+    </div>
+  </section>
+
+  <section class="card" id="camera-card">
+    <div class="card-head">
+      <h2>Camera <small id="cam-src"></small></h2>
+      <div class="tools"><button id="cam-toggle">start camera</button><button id="cam-snap" title="save a still">still</button></div>
+    </div>
+    <div class="cam-wrap" id="cam-wrap">
+      <img id="cam" alt="">
+      <div class="cam-box" id="cam-box"><span id="cam-msg">The camera starts when you press <b>start camera</b> (it stays off otherwise).</span></div>
+    </div>
+  </section>
+
+  <section class="card" id="telemetry-card">
+    <div class="card-head"><h2>Drone <small id="tele-sub"></small></h2></div>
+    <div class="stats">
+      <div class="stat"><label>state</label><b id="t-state">–</b></div>
+      <div class="stat"><label>battery</label><b id="t-batt">–</b></div>
+      <div class="stat"><label>height</label><b id="t-height">–</b></div>
+      <div class="stat"><label>front</label><b id="t-front">–</b></div>
+      <div class="stat"><label>from takeoff</label><b id="t-dist">–</b></div>
+      <div class="stat"><label>speed</label><b id="t-speed">–</b></div>
+    </div>
+    <div class="job" id="t-job">no job</div>
+    <div class="sparks">
+      <div><label>height cm</label><canvas class="spark" id="sp-height"></canvas></div>
+      <div><label>front cm</label><canvas class="spark" id="sp-front"></canvas></div>
+      <div><label>speed cm/s</label><canvas class="spark" id="sp-speed"></canvas></div>
+      <div><label>battery %</label><canvas class="spark" id="sp-batt"></canvas></div>
+    </div>
+  </section>
+
+  <section class="card" id="training-card">
+    <div class="card-head">
+      <h2>Training on bebian <small id="tr-sub"></small></h2>
+      <div class="tools">
+        <button id="tr-train" title="train now on the newest model, with the settings the app sent last">train now</button>
+        <button id="tr-stop" class="warn" title="stop the training">stop</button>
+      </div>
+    </div>
+    <div class="progress"><div id="tr-bar"></div><span id="tr-progress">idle</span></div>
+    <div class="last" id="tr-last"></div>
+    <div class="cols">
+      <table class="settings">
+        <thead><tr><th>setting</th><th>stock</th><th>trained</th><th>in use</th><th>limits</th></tr></thead>
+        <tbody id="tr-settings"></tbody>
+      </table>
+      <table class="model">
+        <thead><tr><th colspan="2">what real flights showed <small id="tr-flights"></small></th></tr></thead>
+        <tbody id="tr-model"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card" id="events-card">
+    <div class="card-head"><h2>What happened</h2></div>
+    <ol class="events" id="events"></ol>
+  </section>
+
+  <section class="card" id="flights-card">
+    <div class="card-head"><h2>Recorded flights</h2></div>
+    <table class="flights">
+      <thead><tr><th>flight</th><th>size</th><th>on bebian</th><th>learned</th><th></th></tr></thead>
+      <tbody id="flights"></tbody>
+    </table>
+  </section>
+</main>
+<footer id="footer">This page only watches. Flights are started from the app, with someone next to the drone.</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

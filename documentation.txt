@@ -124,7 +124,7 @@ Workflow:
   * Attempts, best score and skills total (best autonomous + best piloting) persist in logs/adc_attempts.json.
   * On a REAL EDU every `mission run` asks for confirmation and shows the checklist first (`-y` skips the dialog;
     failed automatic checks, e.g. low battery, refuse the run either way).
-  * The `min_battery` pre-flight threshold (default 40%) is a team setting, NOT an RECF number.
+  * The `min_battery` pre-flight threshold (default 35%) is a team setting, NOT an RECF number.
 
 Built-in routines: hover_test, takeoff_land, phase1 (red arch > green keyhole > cube), spiral (mini 1>2>3),
 phase3 (blue arch > yellow keyhole > tunnel), full_run (laps while time remains, then bullseye).
@@ -184,8 +184,10 @@ Flying around obstacles (EDU, simulator and --demo; these need the range sensor)
     through <element>         a routine's through() with the obstacle guard: lines up, flies through, claims the points
     landon pad|bullseye|cube  fly to the target and land on it
     explore <seconds> [top]   wander: fly ahead until something is in the way (or a 40-120 cm leg ends), turn somewhere
-                              open, repeat; heads back inward near the geofence (3-300 s). With a top height
-                              (`explore 30 130`) it also changes altitude before most legs, between 40 cm and the top.
+                              open, repeat; heads back inward near the geofence (3-300 s). It changes altitude before
+                              every leg, between 40 cm and the top (`explore 30 130`), or [bot] explore_top_cm (120;
+                              0 keeps the takeoff height). It ends early once the battery reads under [bot]
+                              min_battery (35%). With [bot] motion = "flow" it flies one smooth motion instead (below).
                               Nothing looks UP, so climbs are only kept safe by max_alt_cm (set it below your ceiling,
                               lights, shelves) and field.toml. Coming DOWN, it reads the bottom sensor first and stays
                               30 cm above whatever is under it (a table, a box).
@@ -203,6 +205,17 @@ Flying around obstacles (EDU, simulator and --demo; these need the range sensor)
   frames are thin, so the beam can miss them). Before each nav leg the drone glances 20 degrees left and right, because up
   close the beam is narrower than the drone; plan and live forward moves glance the same way first. Nothing looks up, down, sideways or back: up/down and sideways/backward moves
   are flown blind, and a climb or descent into a known field element is refused.
+
+  Smooth explore ([bot] motion = "flow"; everything except explore still creeps). Instead of fly straight -> stop ->
+  turn on the spot -> fly straight, explore flies one continuous motion: forward speed, turning and climbing are
+  blended on the sticks about ten times a second. It curves to a new direction every few seconds (about 45 degrees a
+  second), picks a new height every few seconds and climbs or descends while it flies (only creeping forward while it
+  comes down), slows down smoothly as things get closer (it always keeps room to stop, margin plus braking distance),
+  bends away from anything its map has seen close beside it, and turns back inside before the geofence. Only when
+  something is right in front does it swerve on the spot, toward the side the map says is open. It steers by the
+  drone's own position, heading and height, and measures how fast the yaw stick turns it and the throttle climbs it as
+  it flies (and which way round: that had never been checked on a real EDU). In simulation, at the drift the real drone
+  showed: 1 crash in 1,000 one-minute flights against 71 for the creep, and half again more ground covered.
 
 Plain-English plans:
     ask take off, fly through the red arch, then the green keyhole, and land on the pad
@@ -253,6 +266,64 @@ Phone camera (watch a live flight from outside, review it afterwards):
   The model never sees the pictures. A slow camera never holds the drone: a frame is skipped instead. [bot] camera_url
   keeps it (don't put a camera password there; a user:password@ URL typed in the console is masked in the logs).
 
+Learning (it trains in simulation, and every real flight recalibrates the simulation):
+    learn                     what it has learned: the drone's real speed, how far it slides after a stop, how often a
+                              stop or a sensor reply gets lost, the trained settings, and what is in use now
+    learn train [rounds]      retrain now (about 25 s in the background; 1-50 rounds, default 8)
+    learn stop                end a training early (taking off ends it too)
+    learn auto on|off         on (default): after every real flight it recalibrates, then retrains by itself
+    learn note <text>         add to the flight's record, e.g. `learn note touched the wall`
+    learn flights             the recorded flights (logs/flights/), and which ones it has learned from
+    learn calibrate <file>    learn from one of them by hand
+    learn reset               forget it all and go back to the stock settings (keeps learned.json.bak)
+  How it works:
+  1. Every real CoDrone EDU flight is recorded to logs/flights/flight-<time>.jsonl: the telemetry, plus every creep
+     the bot flew (where the drone said it was, when the sticks centred, where it came to rest) and every turn.
+     Demo and simulator flights are never recorded or learned from.
+  2. When the drone lands, the drone model is recalibrated from that flight: the real speed at full stick, the
+     coasting after a stop, the share of stops that never arrived (what hit the wall on 2026-11-28), lost range
+     replies, sensor jitter, turn error. The bot uses the new speed and coasting from the next leg on. Each flight
+     counts less as evidence piles up, and a quantity it has little evidence for stays close to the first-flight
+     measurements.
+  3. Then it retrains: about 1,200 simulated 30 s explores in random rooms (walls, boxes, thin posts), on drones
+     drawn from the model (the less it knows, the wider the spread). It tunes margin_cm, creep_cm_s, creep_brake_s
+     and creep_tick_cm, then checks the result on 40 rooms it never trained on. The new settings are used only if
+     they crash no more often there than the current ones, come no closer to things, and do better. It never goes
+     under a 30 cm margin or a 0.3 s brake wait, and never creeps more than 20% faster than a real flight has
+     (25 cm/s so far, so 30 cm/s for now; 35 cm/s at most): its braking was only measured that fast. The simulator
+     doesn't know about glass, cables or people.
+  Everything learned is in logs/learned.json. Anything you set in config.toml [bot] wins over what training picks,
+  and training then leaves that setting alone. The simulator is only as good as the flights it was calibrated on,
+  so keep the first flights after a change short (explore 20, 1 m geofence) with someone next to the drone.
+  Training on another computer (here: bebian, which also runs the LLM): set trainer_url in config.toml [bot], e.g.
+  trainer_url = "http://10.0.0.87:8765". Steps 2 and 3 then happen there, never on this computer: after landing
+  the flight is sent to the trainer, which recalibrates and retrains with a much bigger budget (about 16,500
+  explores, a 200-room safety check, then a second one on 400 rooms it has never seen; about 35 s on 12 cores). What
+  it learned comes back and is used once the drone is on the ground. If the trainer can't be reached, the flight
+  waits in logs/flights/ and goes with the next one.
+    learn sync                send the trainer any flights it hasn't got, and fetch what it learned
+    learn constant on|off     the trainer keeps training, one run after another on new simulated rooms (30 s rest
+                              between; a new flight's run goes first; it stays on across restarts of the trainer).
+                              `learn stop` ends it too. The app takes what it finds when it starts, after a flight,
+                              or on `learn sync`
+  Set it up or update it after code changes with scripts/deploy-trainer.sh [ssh-host] (it ships codrone_tui/,
+  installs the systemd user service codrone-trainer there, and makes the shared token: keys.toml `trainer` here,
+  ~/codrone-trainer/token.env there). Its logs: ssh bebian journalctl --user -u codrone-trainer -f
+
+Live dashboard (a web page: the drone, the training on bebian, the LLM, a camera):
+    scripts/install-dashboard.sh [camera] [fps]   run it as a user service on port 8780 (camera: /dev/video0 by
+                                            default, a phone camera URL, or "" for none; fps: 30 by default)
+    python3 -m codrone_tui.dashboard        or run it by hand (--port, --camera, --camera-size, --camera-fps)
+  On this computer open http://127.0.0.1:8780/. From a phone or another computer use the link with the key in
+  ~/.config/codrone-tui/dashboard-url.txt (it opens once; the browser remembers it).
+  It shows: a top-down map of the flight being recorded (the drone's own position, the bot's legs, what the front
+  sensor hit, the geofence) and of any recorded flight (with replay); state, battery, height, front range, speed and
+  the job running; the training on bebian (progress, the last result, settings stock / trained / in use, what real
+  flights showed about the drone), with train now and stop; what happened (the trainer's events); and the camera.
+  It only watches: nothing on it flies the drone. The app feeds it through logs/live.json (a few times a second while
+  a drone is connected). The camera runs only while someone watches it (or something takes a still), and the bot's
+  camera_url can point at http://127.0.0.1:8780/camera.jpg to use the same camera.
+
 Language model: local Ollama (default) or a hosted API with your key:
     llm provider anthropic    or openai (also OpenRouter, Groq, LM Studio...: set [bot] api_url), ollama, off
     llm key                   masked dialog; tick "remember" to keep it in ~/.config/codrone-tui/keys.toml (mode 600)
@@ -260,7 +331,8 @@ Language model: local Ollama (default) or a hosted API with your key:
     llm use claude-sonnet-5-5 pick the model (anthropic default: claude-haiku-5-5, fast enough for live mode)
   Keys never go into config.toml, the console, the command history or logs/. `llm key <key>` typed inline also works
   and is masked, but the dialog is better. [bot] settings: llm, api_model, api_url, api_key_env, live_record,
-  camera_url, camera_timeout_s, camera_every_s, motion, creep_tick_cm, creep_cm_s, creep_brake_s.
+  camera_url, camera_timeout_s, camera_every_s, motion (creep, steps, flow), creep_tick_cm, creep_cm_s, creep_brake_s,
+  explore_top_cm, min_battery.
 
   Ollama, once per machine: install it, start `ollama serve` (or its service), then `ollama pull qwen3.5:9b`. On a slower
   computer pick a smaller model (`llm use <model>`, or [bot] model in config.toml). Without Ollama, `ask` still
@@ -301,7 +373,7 @@ EDU NOTES
 CONFIG  (optional config.toml next to the scripts; every key has a default)
 ------
     [ui]   theme = "btop"   layout = "auto"   poll_hz = 5.0
-    [edu]  port = "COM5"    min_battery = 40
+    [edu]  port = "COM5"    min_battery = 35
     [sim]  cm_per_s = 80.0  vertical_cm_per_s = 60.0  verify = true
     [pilot] speed = 2   rate_hz = 20.0   hold = "auto"   ("repeat" = always guess from key repeats)
     [log]  commands = true                               (false = no command log file)
@@ -321,7 +393,8 @@ FILES
     codrone_tui/bot/        settings, sensing, grid, navigator, context, world, procedure, phrases, ollama, planner
                             (the bot; no UI code either)
     codrone_tui/            app, commands, adc_ui, bot_ui, screens, config, cli, styles.tcss, widgets/
-    field.toml  routines/  logs/               field layout, your routines, command logs (unless off) + attempt logs
+    field.toml  routines/  logs/               field layout, your routines, command logs (unless off) + attempt logs,
+                                               logs/flights/ (recorded real flights) and logs/learned.json (learning)
     pilot_keys.toml                            your PILOT key bindings (created by `pilot bind` / `pilot run`)
     tests/                                     python -m pytest -q   (299 tests, ~1 min; no hardware or Ollama needed)
     docs/DEVELOPMENT.md                        developer notes (units, vendor quirks, tuning constants)

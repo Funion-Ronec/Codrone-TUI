@@ -24,6 +24,7 @@ class TelemetryPoller:
         self.on_sample = on_sample
         self.on_error = on_error
         self.history: deque[Telemetry] = deque(maxlen=history)
+        self.listeners: list[Callable[[Telemetry], None]] = []  # also called with every sample, on this thread
         self.latest: Telemetry | None = None
         self.errors = 0
         self.samples = 0
@@ -61,6 +62,11 @@ class TelemetryPoller:
                     self.samples += 1
                     if self.on_sample:
                         self.on_sample(t)
+                    for fn in list(self.listeners):
+                        try:
+                            fn(t)
+                        except Exception:  # noqa: BLE001 - a listener's bug must not stop the telemetry
+                            pass
                 except BaseException as exc:  # BaseException on purpose, vendor lib can throw SystemExit
                     self.errors += 1
                     msg = f"{type(exc).__name__}: {exc}"

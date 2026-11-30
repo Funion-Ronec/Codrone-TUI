@@ -14,6 +14,25 @@ def real_asyncio_sleep():
     asyncio.sleep = asyncio.tasks.sleep
 
 
+@pytest.fixture(autouse=True)
+def private_log_dir(tmp_path, monkeypatch):
+    """Apps built in tests keep their logs, flight records and learned.json (bot/learning.py) in the test's own
+    folder: nothing reads or writes the real logs/ (a learned.json there would change the bot's settings)."""
+    from codrone_tui import commands
+
+    monkeypatch.setattr(commands, "LOG_DIR", tmp_path / "logs")
+
+
+@pytest.fixture(autouse=True)
+def no_local_config(tmp_path, monkeypatch):
+    """The repo's config.toml is this computer's own settings (an LLM and a trainer service on another machine,
+    motion = "flow", ...): apps built in tests never read it, so the suite runs as on a fresh clone and never talks
+    to (or takes settings from) the real trainer or LLM it may name. Tests that want those start their own."""
+    from codrone_tui import config
+
+    monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path / "no-local-config")  # only load_config's default path
+
+
 class FakeOllama:
     """A tiny HTTP server standing in for Ollama: /api/chat answers with queued replies (a dict becomes the
     model's JSON content, a (status, message) tuple an error), /api/tags lists `models`. Requests are recorded."""

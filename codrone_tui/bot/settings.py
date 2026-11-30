@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 LLM_MODES = ("ollama", "anthropic", "openai", "off")
-MOTIONS = ("creep", "steps")
+MOTIONS = ("creep", "steps", "flow")
 
 
 @dataclass
@@ -23,15 +23,18 @@ class BotSettings:
 
     # how forward flight is flown
     motion: str = "creep"  # "creep": steady slow stick flight, a reading every creep_tick_cm, stops the moment
-    #                        something is in the way; "steps": separate move commands of up to max_step_cm
+    #                        something is in the way; "steps": separate move commands of up to max_step_cm;
+    #                        "flow": explore flies one smooth continuous motion (bot/flow.py), everything else creeps
     creep_tick_cm: float = 5.0  # read the sensor after every this many cm (a 100 cm move = 20 ticks)
-    creep_cm_s: float = 25.0  # creep speed; slower stops shorter
+    creep_cm_s: float = 25.0  # creep speed; slower stops shorter (flow's top speed too)
     creep_brake_s: float = 0.3  # sticks centred this long after a creep, so the drone stops before what's next
+    explore_top_cm: float = 120.0  # explore changes height between 40 cm and this (0 = keeps the takeoff height)
 
     # flight limits
     max_alt_cm: float = 150.0
     min_alt_cm: float = 20.0
     geofence_cm: float = 600.0  # max distance from the takeoff point
+    min_battery: int = 35  # explore ends once the drone reports less than this (percent; 0 = never)
     blind_warn_cm: float = 50.0  # sideways / backward moves longer than this get a warning
 
     # map + route planner
@@ -61,6 +64,9 @@ class BotSettings:
     camera_timeout_s: float = 3.0
     camera_every_s: float = 2.0  # during `live`, a still this often (and one at every step)
     live_record: bool = True  # keep the guidance and what happened in logs/bot-live-*.jsonl
+
+    # learning (bot/learning.py): where the calibrating and training happen
+    trainer_url: str = ""  # "" = on this computer; else the trainer service, e.g. "http://10.0.0.87:8765"
 
     @classmethod
     def from_config(cls, section: object) -> tuple["BotSettings", list[str]]:

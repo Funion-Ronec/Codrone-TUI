@@ -3,8 +3,9 @@
 # with the same guard as everything else (forward flight creeps and stops for obstacles).
 #   explore    wander for N seconds: fly forward until something is in the way or a leg ends, turn somewhere
 #              open, repeat. Keeps inside the geofence by heading back toward the takeoff point near its edge.
-#              Given a top height, it also changes altitude between legs. Nothing looks up, so climbs rely on
-#              max_alt_cm and field.toml; before coming down it reads the bottom sensor and stays above what's below.
+#              It changes altitude between legs, up to the top height given or settings.explore_top_cm. Nothing
+#              looks up, so climbs rely on max_alt_cm and field.toml; before coming down it reads the bottom sensor
+#              and stays above what's below. With motion = "flow" it flies all of that as one smooth motion (flow.py).
 #   home       back to the takeoff point, around obstacles, facing the takeoff direction.
 #   land_spot  look around; land if nothing is close, otherwise move away from the nearest thing and look again.
 
@@ -24,7 +25,7 @@ EXPLORE_TRIES = 4  # headings tried before turning right round
 EXPLORE_OPEN_CM = 40.0  # a heading counts as open with at least this much free room ahead
 FENCE_EDGE_CM = 80.0  # this close to the geofence, the next leg points back inward
 EXPLORE_LOW_CM = 40.0  # lowest height explore picks (lower is where boxes and chairs are)
-EXPLORE_HEIGHT_CHANCE = 0.7  # chance of a new height before each leg, when a top height is given
+EXPLORE_HEIGHT_CHANCE = 1.0  # chance of a new height before each leg, when there is a top height (every leg)
 EXPLORE_HEIGHT_STEP_CM = 25.0  # a new height is at least this far from the current one, so it shows
 MIN_HEIGHT_CHANGE_CM = 15.0
 BELOW_CLEAR_CM = 30.0  # coming down, stay at least this far above whatever the bottom sensor sees
@@ -34,12 +35,31 @@ SPOT_SHIFT_CM = 40.0
 SPOT_ANGLES = (0.0, 90.0, 180.0, 270.0)
 
 
-def explore(ctx: BotContext, seconds: float, seed: int | None = None, top_cm: float | None = None) -> dict[str, float]:
+def battery_low(ctx: BotContext) -> int | None:
+    # the battery percentage if it is under settings.min_battery, else None (also when it can't be read)
+    floor = ctx.settings.min_battery
+    if floor <= 0:
+        return None
+    try:
+        pct = ctx.backend.read_telemetry().battery
+    except Exception:  # noqa: BLE001 - no reading: the app's own checks and the pilot are still there
+        return None
+    return pct if pct is not None and pct < floor else None
+
+
+def explore(ctx: BotContext, seconds: float, seed: int | None = None, top_cm: float | None = None) -> dict:
     nav, s = ctx.nav, ctx.settings
+    if top_cm is None and s.explore_top_cm > 0:
+        top_cm = s.explore_top_cm
+    if nav.creeping and s.motion == "flow":
+        from .flow import explore_flow  # noqa: PLC0415 - flow builds on this module's constants
+
+        return explore_flow(ctx, seconds, seed=seed, top_cm=top_cm)
     rng = random.Random(seed)
     clock = ctx._clock  # the routine's clock: real time in flight, virtual time in a dry run
     end = clock() + float(seconds)
     flown = legs = turns = climbs = 0.0
+    ended = "time"
     low = max(EXPLORE_LOW_CM, s.min_alt_cm)
     top = None if top_cm is None else min(float(top_cm), s.max_alt_cm)
     if top is not None and top - low < MIN_HEIGHT_CHANGE_CM:
@@ -47,6 +67,11 @@ def explore(ctx: BotContext, seconds: float, seed: int | None = None, top_cm: fl
     ctx.log(f"explore {seconds:g} s" + (f", heights {low:.0f}-{top:.0f} cm" if top is not None else ""))
     while clock() < end:
         ctx.check()
+        pct = battery_low(ctx)
+        if pct is not None:
+            ctx.log(f"  battery at {pct}% (floor {s.min_battery}%): ending explore")
+            ended = "battery"
+            break
         p = nav.pose
         if math.hypot(p.x, p.y) > s.geofence_cm - FENCE_EDGE_CM:
             nav.face((bearing(p.x, p.y, 0.0, 0.0) + rng.uniform(-30, 30)) % 360.0)  # near the edge: back inward
@@ -79,7 +104,7 @@ def explore(ctx: BotContext, seconds: float, seed: int | None = None, top_cm: fl
             turns += 1
     ctx.log(f"explored {flown:.0f} cm in {legs:.0f} legs and {turns:.0f} turns"
             + (f", {climbs:.0f} height change(s)" if top is not None else ""))
-    return {"flown_cm": flown, "legs": legs, "turns": turns, "height_changes": climbs}
+    return {"flown_cm": flown, "legs": legs, "turns": turns, "height_changes": climbs, "ended": ended}
 
 
 def change_height(ctx: BotContext, target: float) -> int:
@@ -92,7 +117,8 @@ def change_height(ctx: BotContext, target: float) -> int:
         below = _below(ctx)
         if below is not None and below < p.z - 5.0:
             # something under the drone is higher than the floor: never come down closer than BELOW_CLEAR_CM to it
-            target = max(target, p.z - below + BELOW_CLEAR_CM)
+            # (but don't climb for it either: that could go past the top height it was given)
+            target = max(target, min(p.z, p.z - below + BELOW_CLEAR_CM))
     delta = target - p.z
     if abs(delta) < MIN_HEIGHT_CHANGE_CM:
         return 0

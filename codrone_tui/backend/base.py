@@ -3,12 +3,17 @@ from __future__ import annotations
 import abc
 import enum
 import math
+import threading
 import time
 from dataclasses import dataclass, field
 
 
 class BackendError(RuntimeError):
     pass
+
+
+class Aborted(Exception):
+    """A stop request (soft stop, urgent land, emergency stop) ended the running command."""
 
 
 class NotSupported(BackendError):
@@ -109,10 +114,24 @@ class DroneBackend(abc.ABC):
     stick_hz: float = 20.0
     realtime: bool = True  # False for mocks: their flying time isn't wall-clock time
     stick_cm_s: float = 100.0  # estimated speed at full forward stick (creep and dead reckoning use it)
+    coast_s: float = 0.0  # after the sticks centre it keeps going about speed x this (a real drone brakes, a mock doesn't)
+    stick_deg_s: float = 120.0  # estimated turn rate at full yaw stick (smooth flight steers by the drone's own yaw)
+    stick_climb_cm_s: float = 100.0  # estimated climb rate at full throttle (smooth flight goes by measured height)
 
     def __init__(self) -> None:
         self.pose = Pose()
         self.flying = False
+        self.estops = 0  # bumped by every emergency stop, so a running command can tell one happened
+        self._stop = threading.Event()  # the flight executor's stop event, once bind_stop_event() is called
+
+    def bind_stop_event(self, event: threading.Event) -> None:
+        # The app hands over FlightExecutor.stop_event: abort() sets it, and every job starts with it clear.
+        self._stop = event
+
+    def _pause(self, seconds: float) -> None:
+        """A wait that a stop request ends early: raises Aborted as soon as the stop event is set."""
+        if self._stop.wait(max(0.0, float(seconds))):
+            raise Aborted()
 
     @abc.abstractmethod
     def connect(self, port: str | None = None) -> str: ...
@@ -192,7 +211,63 @@ class DroneBackend(abc.ABC):
         raise NotSupported(f"teleport is not available on {self.title}")
 
     def reset_position(self) -> None:
+        o = self._xy_origin
+        self._mark_xy_origin((0.0 if o is None else o[2]) + self.pose.heading)  # the new x axis: where it faces now
         self.pose.reset()
+
+    def measured_xy(self) -> tuple[float, float] | None:
+        """Where the drone itself says it is (cm, in its own fixed frame, which need not line up with `pose`), if it
+        can tell and has just said so; None otherwise. The bot uses it for how far a leg really went."""
+        return None
+
+    # Where `pose` was last zeroed, in the drone's own frame: (x cm, y cm, which way pose's x axis points there, in
+    # degrees clockwise from the drone's own x axis). Set at takeoff and by reset_position(); None when the drone
+    # can't tell where it is.
+    _xy_origin: tuple[float, float, float] | None = None
+
+    def _mark_xy_origin(self, axis_deg: float) -> None:
+        # call where `pose` x/y are zeroed
+        m = self.measured_xy()
+        self._xy_origin = None if m is None else (m[0], m[1], axis_deg)
+
+    def _mark_takeoff_origin(self) -> None:
+        # At takeoff the drone's own frame lines up with the way it faces (its yaw read 0 there on every recorded
+        # flight; whatever it reads is allowed for), while `pose` keeps the heading it had (only x and y are zeroed).
+        h = self.measured_heading()
+        self._mark_xy_origin((0.0 if h is None else h) - self.pose.heading)
+
+    def measured_heading(self) -> float | None:
+        """Which way the drone itself says it faces (degrees clockwise, in its own frame), or None if it can't tell."""
+        return None
+
+    def pose_heading(self) -> float | None:
+        """measured_heading() in the frame of `pose`, or None. The bot goes by it after turns, which come out long or
+        short, and in smooth flight, which steers on the yaw stick."""
+        o = self._xy_origin
+        h = None if o is None else self.measured_heading()
+        return None if o is None or h is None else (h - o[2]) % 360.0
+
+    def pose_xy(self) -> tuple[float, float] | None:
+        """Where the drone itself says it is, in the frame of `pose` (cm from where `pose` was last zeroed), or None if
+        it can't tell. The bot goes by this rather than its dead reckoning, which misses the drift while turning and
+        hovering (3-10 cm/s on a real EDU) and any sideways slide."""
+        o = self._xy_origin
+        m = None if o is None else self.measured_xy()
+        if o is None or m is None:
+            return None
+        dx, dy = m[0] - o[0], m[1] - o[1]
+        a = math.radians(o[2])
+        return dx * math.cos(a) - dy * math.sin(a), dx * math.sin(a) + dy * math.cos(a)
+
+    def set_belief(self, stick_cm_s: float, coast_s: float) -> None:
+        """What the bot should assume about this drone from now on: speed at full stick, and how long it keeps
+        going after the sticks centre (bot/learning.py sets these from what real flights showed)."""
+        self.stick_cm_s = float(stick_cm_s)
+        self.coast_s = float(coast_s)
+
+    def measured_age_s(self) -> float:
+        """How old the last measured_xy() answer was when it was given (it may come from a cached reply)."""
+        return 0.0
 
     @abc.abstractmethod
     def read_telemetry(self) -> Telemetry:...
