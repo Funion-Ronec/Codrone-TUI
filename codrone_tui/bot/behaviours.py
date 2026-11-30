@@ -51,6 +51,8 @@ def explore(ctx: BotContext, seconds: float, seed: int | None = None, top_cm: fl
     nav, s = ctx.nav, ctx.settings
     if top_cm is None and s.explore_top_cm > 0:
         top_cm = s.explore_top_cm
+    if nav.creeping:
+        nav.stick_speed()  # a speed no stick can be worked out from ends it here, not as a NavError every leg
     if nav.creeping and s.motion == "flow":
         from .flow import explore_flow  # noqa: PLC0415 - flow builds on this module's constants
 

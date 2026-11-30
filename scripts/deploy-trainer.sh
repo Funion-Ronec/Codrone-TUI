@@ -12,6 +12,16 @@ set -euo pipefail
 
 HOST="${1:-bebian}"
 PORT="${2:-8765}"
+# the port goes into the remote shell's command line and the unit, the host to ssh: a number and a name only
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+  echo "port must be a number from 1 to 65535" >&2
+  exit 2
+fi
+PORT="$((10#$PORT))"
+if [[ ! "$HOST" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]]; then
+  echo "ssh host must be a name like bebian or user@10.0.0.87 (an alias from ~/.ssh/config works too)" >&2
+  exit 2
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="${PYTHON:-python3}"
 

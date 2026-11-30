@@ -156,3 +156,75 @@ def test_camera_command(cam, tmp_path):
         assert ctl.settings.camera_url == "" and ctl.panel_state()["camera"] is False
     finally:
         sh.host.executor.shutdown()
+
+
+
+def _jpeg(h):
+    h.send_response(200)
+    h.send_header("Content-Type", "image/jpeg")
+    h.send_header("Content-Length", str(len(JPEG)))
+    h.end_headers()
+    h.wfile.write(JPEG)
+
+
+def test_a_camera_login_goes_to_the_camera_only_never_where_it_redirects():
+    """A redirect on the camera itself keeps the login; one to another address loses it (urllib would copy the
+    Authorization header there)."""
+    seen = {"camera": [], "other": []}
+
+    class Other(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen["other"].append(self.headers.get("Authorization"))
+            _jpeg(self)
+
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Other)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+
+    class Phone(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/shot.jpg":
+                seen["camera"].append(self.headers.get("Authorization"))
+                return _jpeg(self)
+            self.send_response(302)
+            self.send_header("Location", "/shot.jpg" if self.path == "/here" else
+                             f"http://127.0.0.1:{other.server_address[1]}/shot.jpg")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    phone = ThreadingHTTPServer(("127.0.0.1", 0), Phone)
+    threading.Thread(target=phone.serve_forever, daemon=True).start()
+    at = f"127.0.0.1:{phone.server_address[1]}"
+    try:
+        assert Camera(f"http://me:s3cret@{at}/here").snapshot() == (JPEG, "jpg")
+        assert Camera(f"http://me:s3cret@{at}/away").snapshot() == (JPEG, "jpg")
+    finally:
+        phone.shutdown()
+        other.shutdown()
+    assert seen == {"camera": ["Basic bWU6czNjcmV0"], "other": [None]}  # me:s3cret stays on the phone
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:9/shot.jpg?pwd=s3cret x", "http://me:s3cret@127.0.0.1:99999/shot.jpg",
+                                 "http://me:s3cret@127.0.0.1:port/shot.jpg", "http://me:s3cret@[::1/shot.jpg"])
+def test_a_camera_url_urllib_cant_use_is_a_camera_error_not_a_dead_recorder(url, tmp_path):
+    with pytest.raises(CameraError) as caught:
+        Camera(url, timeout_s=1).snapshot()  # (refused when it's set, or when a picture is asked for)
+    assert "s3cret" not in str(caught.value)
+    try:
+        cam = Camera(url, timeout_s=1)
+    except CameraError:
+        return  # refused up front: no recorder ever gets it
+    rec = FrameRecorder(cam, tmp_path / "frames")
+    assert rec.grab("001") == "001"
+    rec.idle(3)
+    assert rec.failed == 1 and rec.grab("002") == "002"  # it said so, and it's still there for the next one
+    rec.close()
+
+
+def test_a_url_without_http_but_with_a_login_is_still_a_camera_url():
+    assert normalise_url("admin:pw@192.168.1.5:8080/shot.jpg?next=http://x").startswith("http://admin:pw@")

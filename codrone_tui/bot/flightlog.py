@@ -115,3 +115,24 @@ def read_flight(path: str | Path) -> Flight:
         elif kind == "note":
             f.notes.append(obj)
     return f
+
+
+HEADER_MAX_CHARS = 1 << 16  # a recorder's header line is well under 1 kB
+
+
+def is_flight_record(path: str | Path) -> bool:
+    """Whether `path` is a flight record: a file whose first line is a recorder header. `learn calibrate` and the
+    uploads to the trainer read nothing else, so no other file (keys.toml...) is ever read or sent, whatever its
+    name or wherever it lies (a flight-*.jsonl name or a link in logs/flights proves nothing)."""
+    p = Path(path)
+    try:
+        if not p.is_file():
+            return False
+        with p.open("r", encoding="utf-8") as f:
+            obj = json.loads(f.readline(HEADER_MAX_CHARS))
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+        return False
+    if not isinstance(obj, dict) or obj.get("kind") != "header":
+        return False
+    t = obj.get("t")
+    return isinstance(t, (int, float)) and not isinstance(t, bool)

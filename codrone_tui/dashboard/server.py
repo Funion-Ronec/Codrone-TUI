@@ -4,8 +4,10 @@
 #
 #   python3 -m codrone_tui.dashboard [--port 8780] [--camera /dev/video0 | --camera http://<phone>:8080/video]
 #
-# From this computer it opens without a key. From anywhere else it needs the link with the key in it, which is
-# written to ~/.config/codrone-tui/dashboard-url.txt (the key itself is `dashboard` in keys.toml).
+# From this computer it opens without a key, by 127.0.0.1, localhost or [::1] only (a web page elsewhere whose name
+# has been pointed at this computer, DNS rebinding, still needs the key). From anywhere else it needs the link with
+# the key in it, which is written to ~/.config/codrone-tui/dashboard-url.txt (the key itself is `dashboard` in
+# keys.toml). A POST must come from the page itself (same origin, or the X-Codrone: 1 header app.js sends).
 #
 #   GET  /                     the page (static/)
 #   GET  /api/live             live.json, how old it is, and the newest flight file from line `from` on
@@ -21,7 +23,9 @@ import argparse
 import hmac
 import ipaddress
 import json
+import math
 import os
+import re
 import secrets
 import socket
 import sys
@@ -50,6 +54,26 @@ URL_FILE = "dashboard-url.txt"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png"}
 FLIGHT_NAME_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")
+KEY_OK = re.compile(r"[A-Za-z0-9_-]{16,}")  # what may go into the cookie (secrets.token_urlsafe(18) makes 24 of these)
+LOCAL_NAMES = ("127.0.0.1", "localhost", "[::1]")
+PROXY_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP", "Via")
+MAX_POST = 64 * 1024
+REQUEST_TIMEOUT_S = 15.0  # a connection that goes quiet this long mid-request is dropped (slowloris)
+OWN_PAGE = "X-Codrone"  # app.js sends it with every post; a page elsewhere can't without asking (CORS), never granted
+SAFE = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; "
+       "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+CSP_LOCKED = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+
+def whole(v: object) -> int | None:
+    # a count or run number for the page: anything else (markup, from a trainer that isn't ours) is dropped
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        return int(v) if math.isfinite(float(v)) else None
+    except OverflowError:  # an int too big for a float
+        return None
 
 
 class Cached:
@@ -156,9 +180,12 @@ class Dashboard:
             return {"ok": False, "error": "no trainer_url in config.toml [bot]", "configured": False}
         try:
             st = self.trainer.status(timeout=4.0)
-            events = self.trainer.events(max(0, int(st.get("last_event") or 0) - 40))
+            events = self.trainer.events(max(0, (whole(st.get("last_event")) or 0) - 40))
         except TrainerError as exc:
             return {"ok": False, "error": str(exc), "configured": True, "url": self.trainer.url}
+        last = st.get("last_run")
+        last = last if isinstance(last, dict) else {}
+        st = {**st, "run": whole(st.get("run")), "last_run": {**last, "run": whole(last.get("run"))}}
         return {"ok": True, "url": self.trainer.url, "status": st, "events": events[-40:], "configured": True}
 
     def _fetch_model(self) -> dict | None:
@@ -168,12 +195,14 @@ class Dashboard:
             data = self.trainer.state().get("state") or {}
         except TrainerError:
             return None
-        m = DroneModel.from_dict(data.get("model") or {})
-        est = {k: {"value": e.value, "se": e.se, "n": e.n} for k, e in m.estimates.items()}
-        rates = {k: {"value": r.value, "hits": r.hits, "total": r.total} for k, r in m.rates.items()}
+        data = data if isinstance(data, dict) else {}
+        m = DroneModel.from_dict(data.get("model") if isinstance(data.get("model"), dict) else {})
+        est = {k: {"value": e.value, "se": e.se, "n": whole(e.n)} for k, e in m.estimates.items()}
+        rates = {k: {"value": r.value, "hits": whole(r.hits), "total": whole(r.total)} for k, r in m.rates.items()}
         stick, coast = m.belief()
         return {"estimates": est, "rates": rates, "fastest_cm_s": m.fastest_cm_s, "flights": list(m.flights),
-                "belief": {"stick_cm_s": stick, "coast_s": coast}, "trained": data.get("trained") or {}}
+                "belief": {"stick_cm_s": stick, "coast_s": coast},
+                "trained": data.get("trained") if isinstance(data.get("trained"), dict) else {}}
 
     def trainer_view(self) -> dict:
         out = dict(self._trainer.get())
@@ -228,18 +257,29 @@ class Dashboard:
 
 def make_server(dash: Dashboard, host: str, port: int, key: str, local_without_key: bool = True
                 ) -> ThreadingHTTPServer:
+    if not key or not KEY_OK.fullmatch(key):
+        raise ValueError("the dashboard key (`dashboard` in keys.toml) must be 16 or more letters, digits, - and _")
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "codrone-dashboard"
+        timeout = REQUEST_TIMEOUT_S
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             pass
 
         # replies --------------------------------------------------------------------------------------
-        def _send(self, code: int, body: bytes, kind: str, extra: dict | None = None) -> None:
+        def _safe_headers(self, csp: str = CSP) -> None:
+            # never in a frame (clickjacking the stop button), never sniffed into another type
+            for k, v in SAFE.items():
+                self.send_header(k, v)
+            self.send_header("Content-Security-Policy", csp)
+
+        def _send(self, code: int, body: bytes, kind: str, extra: dict | None = None, csp: str = CSP) -> None:
             self.send_response(code)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self._safe_headers(csp)
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -258,24 +298,54 @@ def make_server(dash: Dashboard, host: str, port: int, key: str, local_without_k
                     return value
             return ""
 
+        def _key_ok(self, given: str) -> bool:
+            return hmac.compare_digest(given.encode("utf-8", "replace"), key.encode())
+
+        def _from_here(self) -> bool:
+            # this computer, by one of its own names: a web page elsewhere whose name now points at 127.0.0.1
+            # (DNS rebinding) sends its own name, and one embedding the camera or posting here says it's cross-site
+            try:
+                if not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                    return False
+            except ValueError:
+                return False
+            if any(self.headers.get(h) for h in PROXY_HEADERS):
+                return False  # came through a proxy here (nginx, tailscale serve...): could be anyone
+            port = self.server.server_address[1]
+            names = {f"{n}:{port}" for n in LOCAL_NAMES} | (set(LOCAL_NAMES) if port == 80 else set())
+            if (self.headers.get("Host") or "").strip().lower() not in names:
+                return False
+            site = self.headers.get("Sec-Fetch-Site")
+            return site in (None, "same-origin", "none") or self.headers.get("Sec-Fetch-Mode") == "navigate"
+
         def _allowed(self, query: dict) -> bool:
-            if local_without_key:
-                try:
-                    if ipaddress.ip_address(self.client_address[0]).is_loopback:
-                        return True
-                except ValueError:
-                    pass
-            return hmac.compare_digest(self._key_given(query).encode(), key.encode())
+            return self._key_ok(self._key_given(query)) or (local_without_key and self._from_here())
+
+        def _own_page(self) -> bool:
+            # a post from the dashboard's own page. Another site can make the browser post here (a form, a no-cors
+            # fetch), but its browser says so (Sec-Fetch-Site, Origin), and it can't add OWN_PAGE without asking
+            # first (a CORS preflight), which nothing here ever answers
+            site = self.headers.get("Sec-Fetch-Site")
+            origin = self.headers.get("Origin")
+            if site is not None and site != "same-origin":
+                return False
+            if origin is not None:
+                where = (self.headers.get("Host") or "").strip().lower()
+                if not where or origin.strip().lower() not in (f"http://{where}", f"https://{where}"):
+                    return False
+            return site == "same-origin" or origin is not None or self.headers.get(OWN_PAGE) == "1"
 
         def do_GET(self) -> None:  # noqa: N802
             url = urlparse(self.path)
             q = parse_qs(url.query)
             if not self._allowed(q):
-                return self._send(401, (STATIC / "locked.html").read_bytes(), TYPES[".html"])
+                return self._send(401, (STATIC / "locked.html").read_bytes(), TYPES[".html"], csp=CSP_LOCKED)
             if "key" in q and url.path == "/":  # the link with the key: keep it in a cookie, drop it from the URL
-                return self._send(303, b"", "text/plain", {
-                    "Location": "/", "Set-Cookie": f"{COOKIE}={q['key'][0]}; Path=/; Max-Age=31536000; "
-                                                   "HttpOnly; SameSite=Strict"})
+                given = q["key"][0]
+                extra = {"Location": "/"}
+                if KEY_OK.fullmatch(given) and self._key_ok(given):  # only ever the real key, never what was sent
+                    extra["Set-Cookie"] = f"{COOKIE}={key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict"
+                return self._send(303, b"", "text/plain", extra)
             try:
                 if url.path in ("/", "/index.html"):
                     return self._file("index.html")
@@ -304,10 +374,20 @@ def make_server(dash: Dashboard, host: str, port: int, key: str, local_without_k
 
         def do_POST(self) -> None:  # noqa: N802
             url = urlparse(self.path)
+            if not self._own_page():  # before the key: a page elsewhere gets nowhere, key or not
+                return self._json(403, {"error": f"only the dashboard's own page can do that (it sends {OWN_PAGE})"})
             if not self._allowed(parse_qs(url.query)):
                 return self._json(401, {"error": "this needs the dashboard link with its key"})
+            length = (self.headers.get("Content-Length") or "0").strip()
             try:
-                size = min(int(self.headers.get("Content-Length") or 0), 65536)
+                size = int(length) if length.isascii() and length.isdigit() else -1
+            except ValueError:  # thousands of digits
+                size = MAX_POST + 1
+            if size < 0:
+                return self._json(400, {"error": "bad Content-Length"})
+            if size > MAX_POST:
+                return self._json(413, {"error": "too big"})
+            try:
                 body = json.loads(self.rfile.read(size) or b"{}") if size else {}
             except ValueError:
                 return self._json(400, {"error": "bad JSON"})
@@ -347,22 +427,21 @@ def make_server(dash: Dashboard, host: str, port: int, key: str, local_without_k
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
+            self._safe_headers()
             self.end_headers()
-            cam.viewers += 1
             seq = 0
-            try:
-                while True:
-                    seq, jpg = cam.next_frame(seq)
-                    if jpg is None:
-                        if cam.error and not cam.running:
-                            return
-                        continue
-                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                                     + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                return
-            finally:
-                cam.viewers -= 1
+            with cam.viewing():
+                try:
+                    while True:
+                        seq, jpg = cam.next_frame(seq)
+                        if jpg is None:
+                            if cam.error and not cam.running:
+                                return
+                            continue
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                         + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
 
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
@@ -398,6 +477,12 @@ def write_url_file(url: str) -> Path:
     return path
 
 
+def camera_source(given: str | None, bot: dict) -> str:
+    # --camera if given ("" = none); else config.toml [bot] camera_url, where a camera with a login belongs (a unit
+    # file and the process list are readable by anyone on the computer)
+    return given if given is not None else str(bot.get("camera_url") or "")
+
+
 def main(argv: list[str] | None = None) -> int:
     from ..commands import LOG_DIR
     from ..config import PROJECT_ROOT
@@ -422,12 +507,16 @@ def main(argv: list[str] | None = None) -> int:
     if bot.get("trainer_url"):
         token, _ = keys.lookup("trainer", TOKEN_ENV)
         trainer = TrainerClient(str(bot["trainer_url"]), token or "", timeout_s=5.0)
-    source = a.camera if a.camera is not None else str(bot.get("camera_url") or "")
+    source = camera_source(a.camera, bot)
     camera = CameraRelay(source, ffmpeg=a.ffmpeg or find_ffmpeg(), size=a.camera_size, fps=a.camera_fps) \
         if source else None
     dash = Dashboard(a.logs, trainer, str(bot.get("ollama_url") or "http://127.0.0.1:11434"), camera)
     key = dashboard_key(keys)
-    server = make_server(dash, a.host, a.port, key)
+    try:
+        server = make_server(dash, a.host, a.port, key)
+    except ValueError as exc:
+        print(f"dashboard: {exc}", file=sys.stderr)
+        return 2
     where = write_url_file(f"http://{lan_address()}:{a.port}/?key={key}")
     print(f"dashboard on http://127.0.0.1:{a.port}/ (this computer, no key needed); from other devices: the link "
           f"in {where}", flush=True)

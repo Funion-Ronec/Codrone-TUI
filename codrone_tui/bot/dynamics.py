@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import asdict, dataclass, field, fields
-from typing import Callable
+from typing import Callable, TypeGuard
 
 from ..backend.base import BackendError, Direction, Pose, Telemetry
 from ..backend.mock import MockBackend
@@ -37,6 +37,14 @@ PRIOR_DRIFT_CM_S = (2.0, 2.0)  # for a drone nothing is known about yet (the rea
 PRIOR_YAW_DEG_S = (120.0, 40.0)
 PRIOR_CLIMB_CM_S = (100.0, 40.0)
 FIRST_FLIGHTS_CM_S = 25.0  # the fastest creep a real flight has measured braking at, before any recording
+# What each estimate can sanely stand for (its prior, and every observation), far wider than any CoDrone EDU: a
+# damaged learned.json or a bad trainer reply outside these makes the model forget that entry, never go wild.
+SANE: dict[str, tuple[float, float]] = {
+    "stick_cm_s": (30.0, 300.0), "coast_s": (0.0, 5.0), "range_noise_cm": (0.0, 100.0), "turn_error": (-0.5, 0.5),
+    "drift_cm_s": (0.0, 100.0), "yaw_deg_s": (10.0, 720.0), "climb_cm_s": (10.0, 500.0),
+}
+MAX_PRIOR_WEIGHT = 100.0  # an estimate's prior is worth at most this many observations
+MAX_RATE_PRIOR = 1e6
 
 
 @dataclass
@@ -183,35 +191,118 @@ class DroneModel:
                 "rates": {k: asdict(v) for k, v in self.rates.items()}, "flights": list(self.flights),
                 "fastest_cm_s": self.fastest_cm_s}
 
+    def observe(self, name: str, x: float) -> bool:
+        """Add an observation of estimate `name`, unless it is outside what the estimate can sanely be (SANE)."""
+        lo, hi = SANE[name]
+        if not (_real(x) and lo <= x <= hi):
+            return False
+        self.estimates[name].add(x)
+        return True
+
     @classmethod
-    def from_dict(cls, data: dict) -> "DroneModel":
-        # unknown or broken entries keep the prior: a damaged file can make the model forget, never go wild
+    def from_dict(cls, data: object, problems: list[str] | None = None) -> "DroneModel":
+        # Unknown entries are ignored; broken ones keep the prior and are listed in `problems`: a damaged file or
+        # a bad trainer reply can make the model forget, never go wild.
         m = cls()
-        for key, raw in (data.get("estimates") or {}).items():
-            cand = _restore(Estimate, raw) if key in m.estimates else None
-            if isinstance(cand, Estimate) and cand.k > 0 and cand.n >= 0 and cand.m2 >= 0:
-                m.estimates[key] = cand
-        for key, raw in (data.get("rates") or {}).items():
-            cand = _restore(Rate, raw) if key in m.rates else None
-            if isinstance(cand, Rate) and 0 <= cand.hits <= cand.total and 0 < cand.prior_hits <= cand.prior_total:
-                m.rates[key] = cand
-        m.flights = [str(f) for f in data.get("flights") or [] if isinstance(f, str)]
+        bad = problems if problems is not None else []
+        if not isinstance(data, dict):
+            bad.append("the drone model is not an object; using the first-flight priors")
+            return m
+        for key, entry in _entries(data, "estimates", bad).items():
+            if key in m.estimates:
+                est, why = _estimate(key, entry, m.estimates[key])
+                if est is None:
+                    bad.append(f"{key}: {why}; using the first-flight prior")
+                else:
+                    m.estimates[key] = est
+        for key, entry in _entries(data, "rates", bad).items():
+            if key in m.rates:
+                rate, why = _rate(entry)
+                if rate is None:
+                    bad.append(f"{key}: {why}; using the first-flight prior")
+                else:
+                    m.rates[key] = rate
+        flights = data.get("flights") or []
+        if isinstance(flights, list):
+            m.flights = [f for f in flights if isinstance(f, str)]
+        else:
+            bad.append("the list of flights learned from is not a list; forgot it")
         fast = data.get("fastest_cm_s")
-        if isinstance(fast, (int, float)) and not isinstance(fast, bool) and 5.0 <= fast <= 200.0:
+        if _real(fast) and 5.0 <= fast <= 200.0:
             m.fastest_cm_s = float(fast)
+        elif fast is not None:
+            bad.append(f"fastest_cm_s {fast!r} is not a speed from 5 to 200 cm/s; using {m.fastest_cm_s:g}")
         return m
 
 
-def _restore(ctor, raw: object):
-    if not isinstance(raw, dict):
-        return None
-    names = {f.name for f in fields(ctor)}
+def _real(v: object) -> TypeGuard[float]:
+    # a finite number, and not a bool or a number written as text (or an int too big for a float)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
     try:
-        cand = ctor(**{k: v for k, v in raw.items() if k in names})
-        vals = [float(v) for v in asdict(cand).values()]
-    except (TypeError, ValueError):
-        return None
-    return cand if all(math.isfinite(v) for v in vals) else None
+        return math.isfinite(float(v))
+    except OverflowError:
+        return False
+
+
+def _count(v: object) -> TypeGuard[float]:
+    return _real(v) and v >= 0 and float(v).is_integer()
+
+
+def _entries(data: dict, part: str, bad: list[str]) -> dict:
+    raw = data.get(part) or {}
+    if isinstance(raw, dict):
+        return raw
+    bad.append(f"the model's {part} are not an object; using the first-flight priors")
+    return {}
+
+
+def _estimate(key: str, raw: object, default: Estimate) -> tuple[Estimate | None, str]:
+    # `default` (the first-flight one) gives the prior's weight k if the entry leaves it out
+    if not isinstance(raw, dict):
+        return None, "not an object"
+    lo, hi = SANE[key]
+    vals = {f.name: raw[f.name] for f in fields(Estimate) if f.name in raw}
+    for k, v in vals.items():
+        if not _real(v):
+            return None, f"{k} {v!r} is not a number"
+    if "prior" not in vals or "prior_sd" not in vals:
+        return None, "no prior"
+    n = vals.pop("n", 0)
+    if not _count(n):
+        return None, f"n {n!r} is not a count"
+    e = Estimate(**{"k": default.k, **{k: float(v) for k, v in vals.items()}}, n=int(n))
+    if not lo <= e.prior <= hi:
+        return None, f"prior {e.prior:g} is outside {lo:g}-{hi:g}"
+    if not 0.0 <= e.prior_sd <= hi - lo:
+        return None, f"prior_sd {e.prior_sd:g} is outside 0-{hi - lo:g}"
+    if not 0.0 < e.k <= MAX_PRIOR_WEIGHT:
+        return None, f"k {e.k:g} is outside 0-{MAX_PRIOR_WEIGHT:g}"
+    if e.n == 0:
+        e.mean = 0.0
+    elif not lo <= e.mean <= hi:
+        return None, f"the mean of {e.n} observation(s), {e.mean:g}, is outside {lo:g}-{hi:g}"
+    # n values within lo..hi are never further apart than that
+    if not 0.0 <= e.m2 <= e.n * ((hi - lo) / 2.0) ** 2 * (1.0 + 1e-9) + 1e-9:
+        return None, f"m2 {e.m2:g} doesn't fit {e.n} observation(s) within {lo:g}-{hi:g}"
+    return e, ""
+
+
+def _rate(raw: object) -> tuple[Rate | None, str]:
+    if not isinstance(raw, dict):
+        return None, "not an object"
+    vals = {"hits": 0, "total": 0, **{k: raw[k] for k in ("prior_hits", "prior_total", "hits", "total") if k in raw}}
+    for k, v in vals.items():
+        if not _real(v):
+            return None, f"{k} {v!r} is not a number"
+    if "prior_hits" not in vals or "prior_total" not in vals:
+        return None, "no prior"
+    ph, pt, hits, total = (vals[k] for k in ("prior_hits", "prior_total", "hits", "total"))
+    if not 0.0 < ph < pt <= MAX_RATE_PRIOR:
+        return None, f"prior {ph:g} of {pt:g} is not a probability between 0 and 1"
+    if not (_count(hits) and _count(total) and hits <= total):
+        return None, f"{hits!r} of {total!r} is not a count"
+    return Rate(float(ph), float(pt), int(hits), int(total)), ""
 
 
 class SimClock:

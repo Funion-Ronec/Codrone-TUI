@@ -15,6 +15,11 @@
 # Everything learned is kept in logs/learned.json (with a trainer: a copy of the trainer's). Precedence, lowest first:
 # the built-in defaults, what training chose, then anything config.toml [bot] sets explicitly (training leaves those
 # alone).
+#
+# What the bot flies with only changes on the ground (not flying, no command running): a new state that comes while
+# it is up waits in Learner._pending for the first poller sample with the drone down. The state, _pending and
+# learned.json change together under Learner._state_lock, and nothing is reported while it (or the recorder's
+# _lock) is held: reporting goes to the UI thread, which may itself be waiting for that lock.
 
 from __future__ import annotations
 
@@ -22,16 +27,17 @@ import dataclasses
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypeGuard
 
 from ..backend.base import DroneBackend, Telemetry
 from .calibrate import calibrate
 from .dynamics import DroneModel
-from .flightlog import FlightRecorder, read_flight
+from .flightlog import FlightRecorder, is_flight_record, read_flight
 from .navigator import Navigator
 from .settings import BotSettings
 from .trainer_client import TrainerClient, TrainerError, profile
@@ -45,8 +51,22 @@ DEFAULT_BUDGET = {"generations": 8, "population": 10, "episodes": 12, "gate_epis
 BUDGET_KEYS = tuple(DEFAULT_BUDGET)
 FOLLOW_POLL_S = 2.0  # with a trainer: how often to ask how its training is going
 FOLLOW_MAX_S = 1800.0
+# What the backend is ever told, whatever the model says (a 5 cm/s belief held every creep tick 26 times too long,
+# at full stick, into the wall; 0 divided by zero)
+BELIEF_STICK_CM_S = (30.0, 300.0)
+BELIEF_COAST_S = (0.05, 3.0)
 
 Out = Callable[..., object]
+
+
+def _real(v: object) -> TypeGuard[float]:
+    # a finite number, and not a bool or a number written as text (or an int too big for a float)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except OverflowError:
+        return False
 
 
 @dataclass
@@ -61,15 +81,56 @@ class LearnedState:
                 "trained_info": dict(self.trained_info), "auto": self.auto}
 
     @classmethod
-    def from_dict(cls, data: dict) -> "LearnedState":
+    def from_dict(cls, data: dict, problems: list[str] | None = None) -> "LearnedState":
+        # what's broken keeps the prior or the stock value, and is listed in `problems`
+        bad = problems if problems is not None else []
+        raw = data.get("trained") or {}
+        if not isinstance(raw, dict):
+            bad.append("the trained settings are not an object; using the stock ones")
+            raw = {}
         trained = {}
-        for k, v in (data.get("trained") or {}).items():
-            if k in TUNABLE and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        for k, v in raw.items():
+            if k not in TUNABLE:
+                continue
+            if _real(v):
                 lo, hi = TUNABLE[k]
                 trained[k] = min(hi, max(lo, float(v)))
+            else:
+                bad.append(f"trained {k} {v!r} is not a number; using the stock value")
         info = data.get("trained_info")
-        return cls(model=DroneModel.from_dict(data.get("model") or {}), trained=trained,
+        return cls(model=DroneModel.from_dict(data.get("model") or {}, bad), trained=trained,
                    trained_info=info if isinstance(info, dict) else {}, auto=data.get("auto") is not False)
+
+
+def _copy(st: LearnedState, **changes: object) -> LearnedState:
+    # a new state from `st` (a state in use is never changed in place: other threads may be reading it)
+    new = LearnedState(model=st.model, trained=dict(st.trained), trained_info=dict(st.trained_info), auto=st.auto)
+    for k, v in changes.items():
+        setattr(new, k, v)
+    return new
+
+
+def run_of(state: LearnedState) -> int:
+    """The trainer's training run `state` comes from (0: none yet, or trained on this computer)."""
+    run = state.trained_info.get("run")
+    return run if isinstance(run, int) and not isinstance(run, bool) and 0 <= run < 2 ** 53 else 0
+
+
+def older(new: LearnedState, than: LearnedState) -> bool:
+    """Whether trainer state `new` is from before `than`: it knows no flight `than` doesn't, and it comes from an
+    earlier training run, or from the same one with fewer flights learned."""
+    a, b = set(new.model.flights), set(than.model.flights)
+    if not a <= b:
+        return False
+    return run_of(new) < run_of(than) or (run_of(new) == run_of(than) and a < b)
+
+
+def safe_belief(model: DroneModel) -> tuple[float, float]:
+    """The model's belief(), within BELIEF_STICK_CM_S and BELIEF_COAST_S (the stock belief for what isn't a number)."""
+    out = []
+    for v, (lo, hi), stock in zip(model.belief(), (BELIEF_STICK_CM_S, BELIEF_COAST_S), DroneModel().belief()):
+        out.append(min(hi, max(lo, float(v))) if _real(v) else stock)
+    return out[0], out[1]
 
 
 def load_state(path: Path) -> tuple[LearnedState, str | None]:
@@ -87,14 +148,44 @@ def load_state(path: Path) -> tuple[LearnedState, str | None]:
             pass
         return LearnedState(), (f"{path.name} could not be read ({exc}); starting again from the first-flight "
                                 f"priors (the old file is now {aside.name})")
-    return LearnedState.from_dict(data), None
+    problems: list[str] = []
+    state = LearnedState.from_dict(data, problems)
+    if problems:
+        return state, f"{path.name} has damaged entries, so the model forgot them: " + "; ".join(problems)
+    return state, None
 
 
 def save_state(state: LearnedState, path: Path) -> None:
+    """Write `state` to `path` all at once: through a temp file of its own in the same folder (several threads or
+    processes may save at the same moment), on disk before it replaces the old one."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state.to_dict(), indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    text = json.dumps(state.to_dict(), indent=1)
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+    try:  # the rename too
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 # training, the same here and on the trainer service ----------------------------------------------------------
@@ -155,14 +246,17 @@ class Learner:
         self.budget = {**DEFAULT_BUDGET, **(train_budget or {})}
         self.remote = remote  # the trainer service, when training happens on another computer
         self.remote_note = ""  # how the last exchange with the trainer went
-        self._pending: LearnedState | None = None  # the trainer's newer state, used once the drone is down
+        self._pending: LearnedState | None = None  # a newer state, used once the drone is down
         self.recorder: FlightRecorder | None = None
         self.last_flight: Path | None = None
         self.training: threading.Thread | None = None
         self.progress = ""
         self._stop = threading.Event()
         self._closing = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # starting and ending a recording
+        self._state_lock = threading.RLock()  # self.state, self._pending and learned.json, changed together
+        self._epoch = 0  # one more for every `learn reset`: the trainer's answers to what was asked before are stale
+        self._said_trainer_problem = ""
         self._stock = {k: getattr(settings, k) for k in TUNABLE}
         self._stock_belief: tuple[float, float] | None = None
         problem = None
@@ -182,6 +276,10 @@ class Learner:
     def out(self, text: str, kind: str = "info") -> None:
         self._out(f"learning: {text}", kind)
 
+    def _warn(self, problem: str | None) -> None:
+        if problem:
+            self.out(problem, "warn")
+
     def _spawn(self, work: Callable[[], object], name: str) -> threading.Thread | None:
         if not self.background:
             work()
@@ -193,27 +291,88 @@ class Learner:
     # what has been learned, in use ---------------------------------------------------------------------
 
     def apply(self) -> None:
-        for k, v in self.state.trained.items():
-            if k in TUNABLE and k not in self.explicit:
+        """Fly with self.state: its trained settings, else the stock ones (config.toml's stay), and on a real EDU the
+        learned speed and coast (within BELIEF_STICK_CM_S / BELIEF_COAST_S), else the backend's own."""
+        with self._state_lock:
+            st = self.state
+            for k in TUNABLE:
+                if k in self.explicit:
+                    continue
+                v = st.trained.get(k)
                 lo, hi = TUNABLE[k]
-                setattr(self.settings, k, min(hi, max(lo, float(v))))
-        b = self._backend()
-        if b is not None and self.records(b) and self.state.model.flights:
-            if self._stock_belief is None:
-                self._stock_belief = (b.stick_cm_s, b.coast_s)
-            b.set_belief(*self.state.model.belief())
+                setattr(self.settings, k, min(hi, max(lo, float(v))) if _real(v) else self._stock[k])
+            b = self._backend()
+            if b is None or not self.records(b):
+                return
+            if st.model.flights:
+                if self._stock_belief is None:
+                    self._stock_belief = (b.stick_cm_s, b.coast_s)
+                b.set_belief(*safe_belief(st.model))
+            elif self._stock_belief is not None:  # forgotten (`learn reset`)
+                b.set_belief(*self._stock_belief)
+                self._stock_belief = None
 
     def attach(self, nav: Navigator) -> Navigator:
         nav.recorder = self.event
         return nav
 
+    def _grounded(self) -> bool:
+        b = self._backend()
+        return not ((b is not None and b.flying) or self._busy())
+
+    @property
+    def waiting(self) -> bool:
+        """A newer state waits for the drone to be down."""
+        return self._pending is not None
+
+    def _take(self, new: LearnedState) -> tuple[bool, str | None]:
+        # With _state_lock held: fly with `new` now (saved, applied) if the drone is on the ground, else keep it for
+        # the first poller sample with the drone down. (in use now?, a save problem to report once the lock is let go)
+        if not self._grounded():
+            self._pending = new
+            return False, None
+        self._pending = None
+        self.state = new
+        problem = self._save_locked()
+        self.apply()
+        return True, problem
+
+    def _use_pending(self) -> None:
+        with self._state_lock:
+            if self._pending is None or not self._grounded():
+                return
+            _, problem = self._take(self._pending)
+        self._warn(problem)
+
     def _save(self) -> None:
+        with self._state_lock:
+            problem = self._save_locked()
+        self._warn(problem)
+
+    def _save_locked(self) -> str | None:
         if self.directory is None:
-            return
+            return None
         try:
             save_state(self.state, self.directory / STATE_NAME)
         except OSError as exc:
-            self.out(f"could not save {STATE_NAME}: {exc}", "warn")
+            return f"could not save {STATE_NAME}: {exc}"
+        return None
+
+    def set_auto(self, on: bool) -> None:
+        """`learn auto on|off`."""
+        with self._state_lock:
+            self.state.auto = bool(on)
+            if self._pending is not None:
+                self._pending.auto = bool(on)
+            problem = self._save_locked()
+        self._warn(problem)
+
+    def _refused_in_the_air(self, command: str) -> bool:
+        if self._grounded():
+            return False
+        self.out(f"not while flying (or while a command runs): `{command}` changes what the bot flies with; "
+                 "try again once the drone is down", "warn")
+        return True
 
     # recording (called on the poller's and the flight thread) ------------------------------------------
 
@@ -221,14 +380,17 @@ class Learner:
         b = self._backend()
         if b is None:
             return
-        if self._pending is not None and not b.flying:
+        if self._pending is not None:
             self._use_pending()
         if self.directory is None or not self.records(b):
             return
+        started = None
         with self._lock:
-            if b.flying and self.recorder is None:
-                self._start(b)
+            if b.flying and self.recorder is None and not self._closing.is_set():
+                self.recorder = started = self._new_recorder(b)
             rec = self.recorder
+        if started is not None:
+            self.out(f"recording this flight to {FLIGHTS_NAME}/{started.path.name}", "dim")
         if rec is None:
             return
         rec.sample(t)
@@ -237,7 +399,7 @@ class Learner:
 
     def close(self) -> None:
         """The app is quitting: finish a recording in progress (learn from it, but don't start training here;
-        a trainer service may still train on it)."""
+        a trainer service may still train on it). What waits for the ground is saved for the next start."""
         self._closing.set()
         with self._lock:
             rec, self.recorder = self.recorder, None
@@ -249,6 +411,14 @@ class Learner:
             else:
                 self.learn_from(rec.path, then_train=False)
         self._stop.set()
+        problem = None
+        with self._state_lock:
+            if self._pending is not None and self.directory is not None:
+                try:
+                    save_state(self._pending, self.directory / STATE_NAME)
+                except OSError as exc:
+                    problem = f"could not save {STATE_NAME}: {exc}"
+        self._warn(problem)
 
     def event(self, kind: str, data: dict) -> None:
         rec = self.recorder
@@ -266,7 +436,7 @@ class Learner:
             return True
         return False
 
-    def _start(self, b: DroneBackend) -> None:
+    def _new_recorder(self, b: DroneBackend) -> FlightRecorder:
         assert self.directory is not None
         folder = self.directory / FLIGHTS_NAME
         stem = f"flight-{time.strftime('%Y_%m_%d_%H_%M_%S')}"
@@ -278,8 +448,7 @@ class Learner:
         rec.start({"backend": b.title, "belief": {"stick_cm_s": b.stick_cm_s, "coast_s": b.coast_s},
                    "settings": {k: getattr(self.settings, k) for k in (*TUNABLE, "geofence_cm")},
                    "model_flights": len(self.state.model.flights)})
-        self.recorder = rec
-        self.out(f"recording this flight to {FLIGHTS_NAME}/{path.name}", "dim")
+        return rec
 
     def _finish(self) -> None:
         with self._lock:
@@ -299,19 +468,23 @@ class Learner:
             return True
         try:
             flight = read_flight(path)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.out(f"could not read {path.name}: {exc}", "error")
             return False
         if not flight.legs:
             self.out(f"{path.name}: {len(flight.samples)} samples but no bot legs, so nothing to learn from "
                      "(the bot learns from its own creeps: explore, ahead, nav…)")
             return False
-        model, report = calibrate(self.state.model, flight)
-        changed = len(model.flights) > len(self.state.model.flights)
-        self.state.model = model
-        self._save()
-        self.apply()
-        self.out(("recalibrated from " if changed else "") + report[0], "ok" if changed else "info")
+        now, problem = True, None
+        with self._state_lock:
+            base = self._pending or self.state
+            model, report = calibrate(base.model, flight)
+            changed = len(model.flights) > len(base.model.flights)
+            if changed:
+                now, problem = self._take(_copy(base, model=model))
+        self._warn(problem)
+        self.out(("recalibrated from " if changed else "") + report[0]
+                 + ("" if now else " (the bot flies with it once the drone is down)"), "ok" if changed else "info")
         for line in report[1:]:
             self._out(f"  {line}", "info")
         if changed and then_train:
@@ -321,14 +494,21 @@ class Learner:
 
     # the trainer service ---------------------------------------------------------------------------------
 
-    def calibrate_file(self, path: Path) -> None:
-        """`learn calibrate`: learn from a recorded flight (here, or on the trainer even if it already has it)."""
+    def calibrate_file(self, path: Path) -> bool:
+        """`learn calibrate`: learn from a recorded flight (here, or on the trainer even if it already has it). Only
+        on the ground, and only a flight record: nothing else is read, or sent anywhere."""
+        if self._refused_in_the_air("learn calibrate"):
+            return False
+        if not is_flight_record(path):
+            self.out(f"{path.name} is not a flight record (see `learn flights`): nothing was read or sent", "error")
+            return False
         if self.remote is None:
             self.learn_from(path, then_train=False)
-            return
+            return True
         t = self._spawn(lambda: self._send([path], train=False, follow=False), "bot-trainer-send")
         if t is not None:
             self.training = t
+        return True
 
     def sync_now(self) -> None:
         """`learn sync`, in the background."""
@@ -347,24 +527,25 @@ class Learner:
         self.remote_note = f"{exc} at {time.strftime('%H:%M:%S')}"
         self.out(f"{exc}: {what}", "warn")
 
-    def _adopt(self, data: object) -> None:
-        """The trainer's state: used now if the drone is on the ground, otherwise as soon as it is."""
+    def _adopt(self, data: object, epoch: int | None = None, *, force: bool = False) -> None:
+        """The trainer's state: used now if the drone is on the ground, otherwise as soon as it is. Never an answer to
+        something asked before a `learn reset` (`epoch`), nor (unless `force`) one older than what is here already."""
         if not isinstance(data, dict):
             return
-        new = LearnedState.from_dict(data)
-        new.auto = self.state.auto  # auto is this app's choice
-        self._pending = new
-        if self._grounded():
-            self._use_pending()
-
-    def _use_pending(self) -> None:
-        with self._lock:
-            new, self._pending = self._pending, None
-        if new is None:
-            return
-        self.state = new
-        self._save()
-        self.apply()
+        problems: list[str] = []
+        new = LearnedState.from_dict(data, problems)
+        with self._state_lock:
+            if epoch is not None and epoch != self._epoch:
+                return
+            if not force and older(new, self._pending or self.state):
+                return
+            new.auto = self.state.auto  # auto is this app's choice
+            _, problem = self._take(new)
+        said = "; ".join(problems)
+        if said and said != self._said_trainer_problem:
+            self.out("the trainer's state has damaged entries, so the model forgot them: " + said, "warn")
+        self._said_trainer_problem = said
+        self._warn(problem)
 
     def sync(self, train: bool = False, also: list[Path] | None = None, quiet: bool = False) -> bool:
         """Send the trainer every recorded flight it doesn't have yet, take what it learned, and (train) retrain
@@ -391,8 +572,9 @@ class Learner:
             run = max(run, got[1])
         self.remote_note = f"in touch at {time.strftime('%H:%M:%S')}"
         if not todo:
+            epoch = self._epoch
             try:
-                self._adopt(self.remote.state().get("state"))
+                self._adopt(self.remote.state().get("state"), epoch)
             except TrainerError as exc:
                 self._unreachable(exc, "couldn't fetch what it learned")
                 return False
@@ -404,10 +586,14 @@ class Learner:
     def _send(self, paths: list[Path], train: bool, follow: bool = True,
               timeout: float | None = None) -> tuple[int, int] | None:
         """Upload flights: (how many taught the trainer something, the training run it started or queued, else 0),
-        or None if it couldn't be reached."""
+        or None if it couldn't be reached. Only flight records go (flightlog.is_flight_record)."""
         assert self.remote is not None
         learned = run = 0
         for path in paths:
+            if not is_flight_record(path):
+                self.out(f"{path.name} is not a flight record: not sent to the trainer", "error")
+                continue
+            epoch = self._epoch
             try:
                 r = self.remote.upload(path, self._profile(), train, timeout=timeout)
             except TrainerError as exc:
@@ -417,7 +603,7 @@ class Learner:
             except OSError as exc:
                 self.out(f"could not read {path.name}: {exc}", "error")
                 continue
-            self._adopt(r.get("state"))
+            self._adopt(r.get("state"), epoch)
             report = [str(line) for line in r.get("report") or []]
             changed = bool(r.get("changed"))
             learned += changed
@@ -460,8 +646,9 @@ class Learner:
             last = st.get("last_run") or {}
             self.progress = str(st.get("progress") or "")
             if int(last.get("run") or 0) >= run or not (st.get("training") or st.get("pending")):
+                epoch = self._epoch
                 try:
-                    self._adopt(self.remote.state().get("state"))
+                    self._adopt(self.remote.state().get("state"), epoch)
                 except TrainerError as exc:
                     self._unreachable(exc, "couldn't fetch the training result")
                     return
@@ -503,10 +690,6 @@ class Learner:
 
     def bounds(self) -> dict[str, tuple[float, float]]:
         return speed_bounds(self.state.model)
-
-    def _grounded(self) -> bool:
-        b = self._backend()
-        return not ((b is not None and b.flying) or self._busy())
 
     def start_training(self, generations: int | None = None, wait_s: float = 0.0) -> bool:
         """Train now, or (wait_s) as soon as the drone is down and nothing is queued, within wait_s. With a trainer
@@ -578,7 +761,9 @@ class Learner:
         self._out(f"  {text}", "dim")
 
     def _train(self, budget: dict) -> None:
-        m = self.state.model
+        self._use_pending()  # a flight learned while the land job was still finishing
+        with self._state_lock:
+            m, epoch = self.state.model, self._epoch
         n = len(m.flights)
         self.out(f"training in simulation on the drone model from {n} real flight(s): about "
                  f"{budget_size(budget)} simulated explores…")
@@ -591,45 +776,55 @@ class Learner:
         self._out(f"  trained: {r.after.line()}", "info")
         if r.candidate:
             self._out("           (" + ", ".join(f"{k} {v:g}" for k, v in r.candidate.items()) + ")", "dim")
-        self.state.trained_info = training_info(r, n)
-        if r.accepted and self._grounded():
-            changes = setting_changes(r.start, r.settings)
-            self.state.trained.update(r.settings)
-            self._save()
-            self.apply()
-            self.out(f"{r.reason}: flying from now on with " + (", ".join(changes) or "the same values"), "ok")
+        now, problem = True, None
+        with self._state_lock:
+            reset = epoch != self._epoch
+            if not reset:
+                # onto the newest state (a flight learned meanwhile stays learned); if the drone took off as it
+                # finished, it waits for the landing like everything else
+                new = _copy(self._pending or self.state, trained_info=training_info(r, n))
+                if r.accepted:
+                    new.trained.update(r.settings)
+                now, problem = self._take(new)
+        if reset:
+            self.out("`learn reset` came while it trained: nothing changed", "warn")
+            return
+        self._warn(problem)
+        if r.accepted:
+            self.out(f"{r.reason}: flying {'from now on' if now else 'once the drone is down'} with "
+                     + (", ".join(setting_changes(r.start, r.settings)) or "the same values"), "ok")
         else:
-            self._save()
             self.out(f"kept the current settings: {r.reason}")
 
     # the rest of `learn` ---------------------------------------------------------------------------------
 
     def reset(self) -> bool:
+        """`learn reset`: forget the drone model and the trained settings, here and on the trainer. Only on the
+        ground; if the drone takes off while the trainer resets, the fresh state waits for the landing."""
+        if self._refused_in_the_air("learn reset"):
+            return False
+        fresh: object = None
         if self.remote is not None:
             try:
                 fresh = self.remote.reset().get("state")
             except TrainerError as exc:
                 self._unreachable(exc, "nothing was reset (the trainer keeps the model; try again once it's back)")
                 return False
-        else:
-            fresh = None
-        if self.directory is not None and (self.directory / STATE_NAME).exists():
-            try:
-                (self.directory / STATE_NAME).replace(self.directory / (STATE_NAME + ".bak"))
-            except OSError:
-                pass
-        auto = self.state.auto
-        self.state = LearnedState.from_dict(fresh) if isinstance(fresh, dict) else LearnedState()
-        self.state.auto = auto
-        self._pending = None
-        for k, v in self._stock.items():
-            if k not in self.explicit:
-                setattr(self.settings, k, v)
-        b = self._backend()
-        if b is not None and self._stock_belief is not None:
-            b.set_belief(*self._stock_belief)
-        self._stock_belief = None
-        self._save()
+        self._stop.set()  # a training here ends, and what it found is dropped (the epoch moves on)
+        problem = None
+        with self._state_lock:
+            self._epoch += 1  # and so are the trainer's answers to anything asked before now
+            epoch = self._epoch
+            if self.directory is not None and (self.directory / STATE_NAME).exists():
+                try:
+                    (self.directory / STATE_NAME).replace(self.directory / (STATE_NAME + ".bak"))
+                except OSError:
+                    pass
+            if self.remote is None:
+                _, problem = self._take(LearnedState(auto=self.state.auto))
+        self._warn(problem)
+        if self.remote is not None:
+            self._adopt(fresh if isinstance(fresh, dict) else LearnedState().to_dict(), epoch, force=True)
         return True
 
     def status_lines(self) -> list[str]:
@@ -665,7 +860,7 @@ class Learner:
             lines.append(f"  config.toml sets {k} = {getattr(self.settings, k):g}, so training leaves {k} alone")
         lines.append("in use now: " + ", ".join(f"{k} {getattr(self.settings, k):g}" for k in TUNABLE))
         if self._pending is not None:
-            lines.append("  the trainer has newer results: they're used once the drone is down")
+            lines.append("  newer results are waiting: the bot flies with them once the drone is down")
         rec = self.recorder
         b = self._backend()
         if rec is not None:

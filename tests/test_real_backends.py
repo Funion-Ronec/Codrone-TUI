@@ -241,6 +241,13 @@ def test_edu_connect_ok_caches_firmware(edu):
     assert edu.info()["drone fw"] == "1.2.3" and edu.info()["controller fw"] == "4.5.6"
 
 
+def test_edu_connect_forgets_the_last_flights_position_origin(edu):
+    edu.connect()
+    edu._xy_origin = (10.0, 20.0, 0.0)  # where the last flight took off, in the drone's own frame
+    edu.connect()
+    assert edu.pose_xy() is None and edu.pose_heading() is None
+
+
 def test_edu_system_exit_becomes_backend_error(edu):
     FakeEduDrone.mode = "exit"
     with pytest.raises(BackendError, match="could not open"):

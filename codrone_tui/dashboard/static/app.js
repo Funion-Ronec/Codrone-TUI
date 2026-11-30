@@ -21,7 +21,9 @@ async function api(path, opts) {
   return body;
 }
 const fmt = (v, d = 0, unit = "") => (v === null || v === undefined || !Number.isFinite(v)) ? "–" : `${Number(v).toFixed(d)}${unit}`;
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// a post carries X-Codrone: the server takes posts only from this page, and a page on another site can't add it
+const post = (path) => api(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Codrone": "1" }, body: "{}" });
 function pill(id, text, cls) { const el = $(id); el.textContent = text; el.className = "pill" + (cls ? " " + cls : ""); }
 function flightLabel(name) {
   const m = /flight-(\d{4})_(\d\d)_(\d\d)_(\d\d)_(\d\d)_(\d\d)/.exec(name || "");
@@ -369,13 +371,14 @@ function showTrainer() {
   $("tr-stop").disabled = !st.training; $("tr-train").disabled = !!st.training;
   const lr = st.last_run || {}, box = $("tr-last");
   if (!lr.run) { box.className = "last"; box.innerHTML = "No training run yet."; }
-  else if (lr.error) { box.className = "last err"; box.innerHTML = `<div class="why">run ${lr.run} failed</div><div class="vs">${esc(lr.error)}</div>`; }
-  else if (lr.stopped) { box.className = "last kept"; box.innerHTML = `<div class="why">run ${lr.run} stopped: nothing changed</div>`; }
+  else if (lr.error) { box.className = "last err"; box.innerHTML = `<div class="why">run ${esc(lr.run)} failed</div><div class="vs">${esc(lr.error)}</div>`; }
+  else if (lr.stopped) { box.className = "last kept"; box.innerHTML = `<div class="why">run ${esc(lr.run)} stopped: nothing changed</div>`; }
   else {
     box.className = "last " + (lr.accepted ? "used" : "kept");
-    box.innerHTML = `<div class="why">run ${lr.run}: ${lr.accepted ? "used" : "not used"} · ${esc(lr.reason)}${lr.took_s ? ` · ${fmt(lr.took_s, 0)} s` : ""}</div>
+    const changes = Array.isArray(lr.changes) ? lr.changes : [];
+    box.innerHTML = `<div class="why">run ${esc(lr.run)}: ${lr.accepted ? "used" : "not used"} · ${esc(lr.reason)}${lr.took_s ? ` · ${fmt(lr.took_s, 0)} s` : ""}</div>
       <div class="vs">before: ${esc(lr.before)}<br>trained: ${esc(lr.after)}</div>
-      ${(lr.changes || []).length ? `<div class="vs">changed: ${esc(lr.changes.join(", "))}</div>` : ""}`;
+      ${changes.length ? `<div class="vs">changed: ${esc(changes.join(", "))}</div>` : ""}`;
   }
   const trained = st.trained || m.trained || {}, inUse = (S.live && S.liveAge < 30 && S.live.settings) || {};
   $("tr-settings").innerHTML = KEYS.map((k) => {
@@ -384,8 +387,8 @@ function showTrainer() {
       <td>${use === undefined ? "–" : fmt(use, 2)}</td><td class="lim">${fmt(lim[0], 0)}–${fmt(lim[1], 0)}</td></tr>`;
   }).join("");
   const e = m.estimates || {}, r = m.rates || {};
-  const est = (k, d, unit, what) => e[k] ? `<tr><td>${what}</td><td>${fmt(e[k].value, d)}${unit} ± ${fmt(e[k].se, d)} <small class="no">(${e[k].n})</small></td></tr>` : "";
-  const rate = (k, what) => r[k] ? `<tr><td>${what}</td><td>${fmt(r[k].value * 100, 1)}% <small class="no">(${r[k].hits} of ${r[k].total})</small></td></tr>` : "";
+  const est = (k, d, unit, what) => e[k] ? `<tr><td>${what}</td><td>${fmt(e[k].value, d)}${unit} ± ${fmt(e[k].se, d)} <small class="no">(${esc(e[k].n)})</small></td></tr>` : "";
+  const rate = (k, what) => r[k] ? `<tr><td>${what}</td><td>${fmt(r[k].value * 100, 1)}% <small class="no">(${esc(r[k].hits)} of ${esc(r[k].total)})</small></td></tr>` : "";
   $("tr-flights").textContent = m.flights ? `· ${m.flights.length} flight(s)` : "";
   $("tr-model").innerHTML = est("stick_cm_s", 0, " cm/s", "speed at full stick") + est("coast_s", 2, " s", "slide after a stop")
     + rate("stop_loss", "stops lost") + rate("range_dropout", "sensor replies lost") + est("range_noise_cm", 1, " cm", "front jitter")
@@ -405,11 +408,11 @@ async function pollTrainer() {
 }
 $("tr-train").onclick = async () => {
   if (!confirm("Train on bebian now, with the settings the app sent last?")) return;
-  try { await api("/api/trainer/train", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (e) { alert(e.message); }
+  try { await post("/api/trainer/train"); } catch (e) { alert(e.message); }
   pollTrainerOnce();
 };
 $("tr-stop").onclick = async () => {
-  try { await api("/api/trainer/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (e) { alert(e.message); }
+  try { await post("/api/trainer/stop"); } catch (e) { alert(e.message); }
   pollTrainerOnce();
 };
 async function pollTrainerOnce() { try { S.trainer = await api("/api/trainer"); showTrainer(); } catch (e) { /* next poll */ } }

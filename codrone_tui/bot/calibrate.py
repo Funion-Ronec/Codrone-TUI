@@ -112,20 +112,23 @@ def calibrate(model: DroneModel, flight: Flight) -> tuple[DroneModel, list[str]]
     samples = sorted((s for s in flight.samples if isinstance(s.get("t"), (int, float))), key=lambda s: s["t"])
     before = {k: e.value for k, e in new.estimates.items()} | {k: r.value for k, r in new.rates.items()}
     legs = sorted((g for g in flight.legs if isinstance(g.get("t0"), (int, float))), key=lambda g: g["t0"])
-    used = lost = 0
+    used = lost = ignored = 0
     for i, leg in enumerate(legs):
         next_t0 = legs[i + 1]["t0"] if i + 1 < len(legs) else math.inf
         obs = _leg_observation(leg, samples, next_t0)
         if obs is None:
             continue
         used += 1
-        new.est("stick_cm_s").add(obs["stick_cm_s"])
-        new.fastest_cm_s = max(new.fastest_cm_s, obs["cm_s"])
+        # an observation outside what any drone could do (dynamics.SANE) says more about the record than the drone
+        if new.observe("stick_cm_s", obs["stick_cm_s"]):
+            new.fastest_cm_s = min(200.0, max(new.fastest_cm_s, obs["cm_s"]))
+        else:
+            ignored += 1
         if "lost" in obs:
             new.rates["stop_loss"].add(obs["lost"])
             lost += obs["lost"]
-        if "coast_s" in obs:
-            new.est("coast_s").add(obs["coast_s"])
+        if "coast_s" in obs and not new.observe("coast_s", obs["coast_s"]):
+            ignored += 1
 
     flying = [s for s in samples if s.get("state") == "Flight"]
     for s in flying:
@@ -140,8 +143,8 @@ def calibrate(model: DroneModel, flight: Flight) -> tuple[DroneModel, list[str]]
         fa, fb, ya, yb = (float(v) for v in vals)
         if math.dist(pa, pb) < 1.0 and abs(ya - yb) < 1.0 and fa < FAR_CM and fb < FAR_CM:
             diffs.append(fb - fa)
-    if len(diffs) >= 8:
-        new.est("range_noise_cm").add(statistics.pstdev(diffs) / math.sqrt(2.0))
+    if len(diffs) >= 8 and not new.observe("range_noise_cm", statistics.pstdev(diffs) / math.sqrt(2.0)):
+        ignored += 1
 
     turns_used = 0
     with_yaw = [s for s in samples if isinstance(s.get("yaw"), (int, float))]
@@ -155,8 +158,7 @@ def calibrate(model: DroneModel, flight: Flight) -> tuple[DroneModel, list[str]]
             continue
         turned = abs(((post[0]["yaw"] - pre[-1]["yaw"] + 180.0) % 360.0) - 180.0)
         err = turned / abs(deg) - 1.0
-        if abs(err) < 0.5:
-            new.est("turn_error").add(err)
+        if abs(err) < 0.5 and new.observe("turn_error", err):
             turns_used += 1
 
     # how far it wandered while turning in place (the bot's dead reckoning used to miss all of it)
@@ -172,7 +174,8 @@ def calibrate(model: DroneModel, flight: Flight) -> tuple[DroneModel, list[str]]
             continue
         (ta, pa), (tb, pb) = pre[-1], post[0]
         wanders.append(math.dist(pa, pb) / (tb - ta))
-        new.est("drift_cm_s").add(_wander_spread(wanders[-1], tb - ta))
+        if not new.observe("drift_cm_s", _wander_spread(wanders[-1], tb - ta)):
+            ignored += 1
 
     new.flights.append(flight.name)
     after = {k: e.value for k, e in new.estimates.items()} | {k: r.value for k, r in new.rates.items()}
@@ -194,4 +197,6 @@ def calibrate(model: DroneModel, flight: Flight) -> tuple[DroneModel, list[str]]
                       f"{before['drift_cm_s']:.1f} -> {after['drift_cm_s']:.1f} cm/s ({e['drift_cm_s'].n} turns so far)")
     if flight.bad_lines:
         report.append(f"  ({flight.bad_lines} unreadable line(s) skipped)")
+    if ignored:
+        report.append(f"  ({ignored} measurement(s) no drone could give ignored)")
     return new, report

@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import queue
+import re
 import threading
 import time
 import urllib.error
@@ -24,7 +26,21 @@ SOI, EOI = b"\xff\xd8", b"\xff\xd9"
 PNG = b"\x89PNG\r\n\x1a\n"
 HINT = "for IP Webcam (Android) use http://<phone-ip>:8080/shot.jpg; any URL that returns a JPEG or MJPEG works"
 
-_OPENER = urllib.request.build_opener()
+class _LoginStaysHome(urllib.request.HTTPRedirectHandler):
+    # urllib copies the camera's login onto wherever a redirect points: it goes to the camera itself only
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _site(new.full_url) != _site(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+def _site(url: str) -> tuple[str, str]:
+    p = urllib.parse.urlsplit(url)
+    return p.scheme.lower(), p.netloc.lower()
+
+
+_OPENER = urllib.request.build_opener(_LoginStaysHome)
 
 
 class CameraError(Exception):
@@ -33,23 +49,47 @@ class CameraError(Exception):
 
 def normalise_url(url: str) -> str:
     url = url.strip()
-    if url and "://" not in url:
+    if url and not _SCHEME.match(url):
         url = "http://" + url
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise CameraError(f"not a camera URL: {url!r} ({HINT})")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        ok = parts.scheme in ("http", "https") and bool(parts.hostname) and (parts.port or 0) >= 0
+    except ValueError:  # (its text repeats the URL)
+        ok = False
+    if not ok:
+        raise CameraError(f"not a camera URL: {safe_url(url)!r} ({HINT})")
     return url
 
 
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _first(text: str, chars: str) -> int:
+    return min((i for i in (text.find(c) for c in chars) if i >= 0), default=-1)
+
+
 def safe_url(url: str) -> str:
-    # what gets printed and logged: no user:password@ if the camera has a login
-    parts = urllib.parse.urlsplit(url)
-    if parts.username or parts.password:
-        host = parts.hostname or ""
-        if parts.port:
-            host += f":{parts.port}"
-        parts = parts._replace(netloc="***@" + host)
-    return urllib.parse.urlunsplit(parts)
+    # what gets printed, logged or shown. Done on the string, not urlsplit (a password with a / # or ? in it, or a
+    # URL without http://, fools that): a login (up to the last @) goes, and so does everything from the first ? ; or
+    # # (a password or key often sits there). An @ after one of those (an email in the query, or a ? in a password)
+    # can't be told apart: then only the scheme is shown. Masking a bit too much of a URL on show does no harm.
+    url = url.strip()
+    m = _SCHEME.match(url)
+    scheme, rest = (m.group(0), url[m.end():]) if m else ("", url)
+    at, cut = rest.rfind("@"), _first(rest, "?;#")
+    if at >= 0 and 0 <= cut < at:
+        return scheme + "***"
+    if at >= 0:
+        rest = "***@" + rest[at + 1:]
+        cut = _first(rest, "?;#")
+    if cut >= 0:
+        rest = rest[:cut + 1] + "***"
+    return scheme + rest
+
+
+def may_hold_login(url: str) -> bool:
+    """Whether safe_url hides part of `url`: then anything that repeats bits of it (an error) mustn't be shown."""
+    return any(c in url for c in "@?;#")
 
 
 def _split_login(url: str) -> tuple[str, dict[str, str]]:
@@ -75,9 +115,9 @@ class Camera:
 
     def snapshot(self) -> tuple[bytes, str]:
         # (image bytes, file extension); raises CameraError
-        plain, auth = _split_login(self.url)
-        req = urllib.request.Request(plain, headers={"User-Agent": "codrone-tui", **auth})
         try:
+            plain, auth = _split_login(self.url)  # (a bad port or IPv6 address raises here)
+            req = urllib.request.Request(plain, headers={"User-Agent": "codrone-tui", **auth})
             with _OPENER.open(req, timeout=self.timeout_s) as resp:
                 kind = (resp.headers.get("Content-Type") or "").lower()
                 if kind.startswith("multipart/"):
@@ -89,6 +129,10 @@ class Camera:
             raise CameraError(f"cannot reach the camera at {safe_url(self.url)} ({exc.reason})") from None
         except (TimeoutError, OSError) as exc:
             raise CameraError(f"camera did not send a picture ({exc or 'timed out'})") from None
+        except (ValueError, http.client.InvalidURL):  # (their texts repeat the URL)
+            raise CameraError(f"that camera URL can't be used: {safe_url(self.url)} -- {HINT}") from None
+        except http.client.HTTPException as exc:
+            raise CameraError(f"camera sent a broken HTTP reply ({type(exc).__name__})") from None
         if len(data) > MAX_IMAGE_BYTES:
             raise CameraError("camera sent more than 8 MB for one picture")
         if data.startswith(SOI):

@@ -9,18 +9,39 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from glob import glob
 from pathlib import Path
+from typing import Iterator
+from urllib.parse import urlsplit
 
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
 IDLE_S = 10.0
 MAX_FRAME = 4 * 1024 * 1024
+
+
+class _LoginStaysHome(urllib.request.HTTPRedirectHandler):
+    # urllib copies the camera's login onto wherever a redirect points: it goes to the camera itself only
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _site(new.full_url) != _site(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+def _site(url: str) -> tuple[str, str]:
+    p = urlsplit(url)
+    return p.scheme.lower(), p.netloc.lower()
+
+
+_OPENER = urllib.request.build_opener(_LoginStaysHome)
 
 
 def find_ffmpeg() -> str | None:
@@ -81,12 +102,24 @@ class CameraRelay:
 
     @staticmethod
     def _safe(url: str) -> str:
-        from urllib.parse import urlsplit, urlunsplit
+        # what the page may show (/api/config is open to anything on this computer): see bot.camera.safe_url
+        from ..bot.camera import safe_url
 
-        p = urlsplit(url)
-        return urlunsplit(p._replace(netloc="***@" + (p.hostname or ""))) if p.username or p.password else url
+        return safe_url(url)
 
     # viewers --------------------------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def viewing(self) -> Iterator[None]:
+        """One viewer of the stream for as long as this lasts (the source keeps running meanwhile)."""
+        with self._cond:
+            self.viewers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self.viewers -= 1
+                self._last_wanted = time.monotonic()
 
     def want(self) -> None:
         """Someone is looking: make sure frames are coming."""
@@ -141,10 +174,26 @@ class CameraRelay:
             else:
                 self._run_url()
         except Exception as exc:  # noqa: BLE001
-            self.error = f"{type(exc).__name__}: {exc}"
+            self.error = self._error_text(exc)  # never the raw text first: the page can read it any time
         finally:
             with self._cond:
                 self._cond.notify_all()
+
+    def _error_text(self, exc: Exception) -> str:
+        # what the page may show of a failure. Errors can repeat the camera URL or bits of it (InvalidURL shows the
+        # path and query, a password with a / in it ends up in a port error), so with a login in the URL only what
+        # can't hold one is shown
+        from ..bot.camera import CameraError, may_hold_login
+
+        text = f"{type(exc).__name__}: {exc}"
+        if self.kind == "device" or not may_hold_login(self.source) or isinstance(exc, CameraError):
+            return text  # (CameraError's messages show the URL through safe_url)
+        if isinstance(exc, urllib.error.HTTPError):
+            return f"the camera answered HTTP {exc.code}"
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, OSError) and not isinstance(reason, ValueError):
+            return f"cannot reach the camera ({reason.strerror or type(reason).__name__})"
+        return f"{type(exc).__name__} (the details are hidden: they could show the camera's login)"
 
     def _run_device(self) -> None:
         if not self.ffmpeg:
@@ -186,7 +235,7 @@ class CameraRelay:
         url = normalise_url(self.source)
         plain, auth = _split_login(url)
         req = urllib.request.Request(plain, headers={"User-Agent": "codrone-tui", **auth})
-        with urllib.request.urlopen(req, timeout=5.0) as r:
+        with _OPENER.open(req, timeout=5.0) as r:
             if "multipart" in (r.headers.get("Content-Type") or "").lower():
                 buf = bytearray()
                 while not self._idle():

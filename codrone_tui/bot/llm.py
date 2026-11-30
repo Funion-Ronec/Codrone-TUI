@@ -29,7 +29,13 @@ DEFAULT_MODEL = {"anthropic": "claude-haiku-5-5", "openai": ""}
 ANTHROPIC_VERSION = "2023-06-01"
 MAX_TOKENS = 2048
 
-_OPENER = urllib.request.build_opener()
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib copies every header (the key too) onto wherever a redirect points, plain http:// included
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class LlmError(OllamaError):
@@ -162,6 +168,10 @@ class _ApiClient:
                 raise LlmError(f"{name} doesn't know model '{self.model}' ({detail}) -- `llm use <model>`") from None
             if exc.code == 429:
                 raise LlmError(f"{name} rate limit or quota reached: {detail}") from None
+            if 300 <= exc.code < 400:
+                where = str(exc.headers.get("Location") or "?")[:120]
+                raise LlmError(f"{name} answered with a redirect (HTTP {exc.code}) to {where}: the key is not sent "
+                               "on -- if that address is right, set [bot] api_url to it") from None
             raise LlmError(f"{name} answered HTTP {exc.code}: {detail}") from None
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):

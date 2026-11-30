@@ -562,7 +562,10 @@ class BotController:
         if word.lower() != "test":
             self.out(f"camera: {safe_url(s.camera_url)} · `camera test` grabs one · `camera off`", "info")
             return
-        cam = Camera(s.camera_url, s.camera_timeout_s)
+        try:
+            cam = Camera(s.camera_url, s.camera_timeout_s)
+        except CameraError as exc:
+            raise UsageError(str(exc)) from None
         folder = self.shell.log_path.parent
 
         def work() -> None:
@@ -636,8 +639,7 @@ class BotController:
         elif sub == "auto":
             if rest.lower() not in ("on", "off"):
                 raise UsageError("learn auto on|off")
-            L.state.auto = rest.lower() == "on"
-            L._save()
+            L.set_auto(rest.lower() == "on")
             self.out("learning: " + ("recalibrates and retrains after every real flight" if L.state.auto else
                                      "auto off: real flights are still recorded; `learn calibrate` and `learn train` "
                                      "by hand"), "ok")
@@ -656,7 +658,7 @@ class BotController:
                 p = L.directory / FLIGHTS_NAME / p
             if not p.exists():
                 raise UsageError(f"no flight file {rest}")
-            L.calibrate_file(p)
+            L.calibrate_file(p)  # only a flight record is read or sent (flightlog.is_flight_record)
         elif sub == "flights":
             folder = L.directory / FLIGHTS_NAME if L.directory is not None else None
             files = sorted(folder.glob("flight-*.jsonl")) if folder is not None and folder.exists() else []
@@ -668,7 +670,8 @@ class BotController:
         elif sub == "reset":
             if L.reset():
                 self.out("learning: forgot the drone model and the trained settings (the old file is learned.json.bak)"
-                         "; back to the stock defaults", "warn")
+                         + ("; the bot flies with the stock defaults once the drone is down" if L.waiting else
+                            "; back to the stock defaults"), "warn")
         else:
             raise UsageError(LEARN_USAGE)
 

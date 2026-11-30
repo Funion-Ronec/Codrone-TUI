@@ -160,10 +160,13 @@ def test_edu_soft_stop_ends_the_wait_after_a_long_move(ex):
     b, fw = make_backend(flying=True)
     b.bind_stop_event(ex.stop_event)
     job = ex.submit("forward 200", lambda: b.move(Direction.FORWARD, 200, speed=0.5))  # about 5 s
-    assert wait_until(lambda: fw.move is MM.Moving, 1.0)
+    # the move is counted once it has started, so this stop lands in the pacing wait, not the start wait
+    assert wait_until(lambda: b.pose.x == 200, 1.5), "the move never got past its start"
+    assert fw.move is MM.Moving
     ex.abort()
     assert wait_until(lambda: finished(job), 0.5), "the stop waited for the move's pacing sleep"
     assert job.state == "cancelled"
+    assert b.pose.x == 200
 
 
 @pytest.fixture

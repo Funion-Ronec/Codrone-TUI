@@ -46,11 +46,11 @@ from urllib.parse import parse_qs, urlparse
 from ..adc.field import FieldConfig, load_field
 from .calibrate import calibrate
 from .flightlog import read_flight
-from .learning import (FLIGHTS_NAME, STATE_NAME, LearnedState, budget_size, load_state, save_state, setting_changes,
-                       train_model, training_info)
+from .learning import (FLIGHTS_NAME, STATE_NAME, LearnedState, budget_size, load_state, run_of, save_state,
+                       setting_changes, train_model, training_info)
 from .settings import BotSettings
-from .trainer_client import DEFAULT_PORT, TOKEN_ENV
-from .training import ParallelRunner, Runner, decide, evaluate, tuned
+from .trainer_client import DEFAULT_PORT, TOKEN_ENV, for_training
+from .training import ParallelRunner, Runner, Score, decide, evaluate, tuned
 
 SERVICE = "codrone-trainer"
 VERSION = 1
@@ -63,9 +63,11 @@ CONTINUOUS_NAME = "continuous.json"
 CONTINUOUS_PAUSE_S = 30.0  # rest between constant runs: bebian stays usable and a new flight's run goes first
 NAME_RE = re.compile(r"flight-[A-Za-z0-9_-]{1,80}\.jsonl")
 MAX_BODY = 32 * 1024 * 1024
+REQUEST_TIMEOUT_S = 15.0  # a connection that goes quiet this long mid-request is dropped (slowloris)
 EVENTS_NAME = "events.jsonl"
 PROFILE_NAME = "client.json"
 FIELD_NAME = "field.toml"
+_REST = {"rest": True}  # _next: rest first, then a constant run
 
 
 class BadRequest(Exception):
@@ -96,14 +98,18 @@ class Trainer:
         self.running = False
         self.pending: dict | None = None
         self.progress = ""
+        self.resets = 0  # a run started before a reset must not bring back what the reset forgot
         self.state, problem = load_state(self.data / STATE_NAME)
         info = self.state.trained_info
-        self.run_seq = int(info.get("run") or 0)
+        self.run_seq = run_of(self.state)  # (a damaged run number counts as none)
         self.last_run: dict = {"run": self.run_seq, "accepted": info.get("accepted"), "reason": info.get("reason"),
                                "before": info.get("before"), "after": info.get("after"),
                                "candidate": info.get("candidate") or {}, "changes": [],
                                "took_s": info.get("took_s")} if info else {}
-        self.profile = self._read_json(self.data / PROFILE_NAME)
+        kept = self._read_json(self.data / PROFILE_NAME)
+        self.profile = self._clean_profile(kept)
+        if self.profile != kept:  # an older app sent its camera login and addresses too: not kept any more
+            self._write(self.data / PROFILE_NAME, json.dumps(self.profile, indent=1))
         self.last_event = max((e["id"] for e in self.events(0, limit=1)), default=0)
         if problem:
             self.event("error", problem)
@@ -158,6 +164,17 @@ class Trainer:
 
     # what the app sends ---------------------------------------------------------------------------------
 
+    @staticmethod
+    def _clean_profile(prof: dict) -> dict:
+        # only what training reads: an older app sent all its settings, its camera's login and the LLM's address too
+        known = {f.name for f in dataclasses.fields(BotSettings)}
+        out = dict(prof)
+        if isinstance(out.get("settings"), dict):
+            out["settings"] = {k: v for k, v in out["settings"].items() if k in known and for_training(k)}
+        if isinstance(out.get("explicit"), list):
+            out["explicit"] = [k for k in out["explicit"] if isinstance(k, str) and k in known and for_training(k)]
+        return out
+
     def _set_profile(self, req: dict) -> None:
         prof = dict(self.profile)
         if "settings" in req:
@@ -172,6 +189,7 @@ class Trainer:
             if req["field_toml"] is not None and not isinstance(req["field_toml"], str):
                 raise BadRequest("field_toml must be text")
             prof["field_toml"] = req["field_toml"]
+        prof = self._clean_profile(prof)
         if prof != self.profile:
             self.profile = prof
             self._write(self.data / PROFILE_NAME, json.dumps(prof, indent=1))
@@ -254,10 +272,11 @@ class Trainer:
 
     def stop(self) -> bool:
         """`learn stop`: the training, and constant training for good."""
-        was = self.halt()
-        if self.continuous:
-            self.set_continuous(False, why=" (stopped)")
-        return was
+        with self.lock:  # both halves at once: a /continuous on can't start a run between them
+            was = self.halt()
+            if self.continuous:
+                self.set_continuous(False, why=" (stopped)")
+            return was
 
     def halt(self) -> bool:
         # stop what runs now, leaving constant training as it is (the service shutting down)
@@ -275,45 +294,71 @@ class Trainer:
             self._write(self.data / CONTINUOUS_NAME, json.dumps({"on": self.continuous}))
             busy = self.running
             if not on:
+                if self.pending is not None and self.pending["why"] == CONSTANT:
+                    self.pending = None  # a constant run that hasn't started yet
                 self._wake.set()  # resting between runs: done
-        if changed:
-            self.event("continuous", (f"constant training on: one run after another on new simulated rooms, "
-                                      f"{self.pause_s:g} s rest between; a winner is used only if it passes two "
-                                      f"safety checks") if on else f"constant training off{why}")
-        run = None
-        if on and not busy:
-            run, _ = self.start_training(why=CONSTANT)
-        return {"continuous": self.continuous, "run": run, "training": self.running}
+            elif busy and self._stop.is_set() and self.pending is None:
+                # the worker is ending a stopped run and would stop there: it gets a constant run to go on with
+                self.pending = {"generations": None, "why": CONSTANT}
+                self._wake.set()
+            run = None
+            if on and not busy:
+                # still under the lock: a /stop can't land between this and the run, and find nothing to stop
+                run, _ = self.start_training(why=CONSTANT)
+            if changed:  # (the run reads the model under the lock first, so this event still comes before its own)
+                self.event("continuous", (f"constant training on: one run after another on new simulated rooms, "
+                                          f"{self.pause_s:g} s rest between; a winner is used only if it passes two "
+                                          f"safety checks") if on else f"constant training off{why}")
+            return {"continuous": self.continuous, "run": run, "training": self.running}
 
     def _work(self, run: int, generations: int | None, why: str) -> None:
+        try:
+            self._runs(run, generations, why)
+        except BaseException:
+            with self.lock:  # this thread is gone: never leave every later /train queued behind it
+                self.running = False
+                self.pending = None  # nobody would run it: it'd only fire after some later run
+            raise
+
+    def _runs(self, run: int, generations: int | None, why: str) -> None:
         while True:
             try:
                 self._train(run, generations, why)
             except Exception as exc:  # noqa: BLE001
                 self.last_run = {"run": run, "error": f"{type(exc).__name__}: {exc}"}
-                self.event("error", f"training run {run} failed: {type(exc).__name__}: {exc}", run=run)
+                try:
+                    self.event("error", f"training run {run} failed: {type(exc).__name__}: {exc}", run=run)
+                except Exception:  # noqa: BLE001, S110 - e.g. the disk is full: last_run still says it
+                    pass
             finally:
                 self.progress = ""
-            with self.lock:
-                nxt, self.pending = self.pending, None
-                if self._stop.is_set() or (nxt is None and not self.continuous):
-                    self.running = False
-                    return
-                if nxt is None:
-                    self._wake.clear()
-            if nxt is None:  # constant training: rest, unless a flight or a stop comes first
+            nxt = self._next(may_rest=True)
+            if nxt is _REST:  # constant training: rest, unless a flight or a stop comes first
                 self.progress = f"resting {self.pause_s:g} s before the next constant run"
                 self._wake.wait(self.pause_s)
                 self.progress = ""
-                with self.lock:
-                    nxt, self.pending = self.pending, None
-                    if self._stop.is_set() or (nxt is None and not self.continuous):
-                        self.running = False
-                        return
-                    nxt = nxt or {"generations": None, "why": CONSTANT}
-            with self.lock:
-                self.run_seq += 1
-                run, generations, why = self.run_seq, nxt["generations"], nxt["why"]
+                nxt = self._next(may_rest=False)
+            if nxt is None:
+                return
+            run, generations, why = nxt["run"], nxt["generations"], nxt["why"]
+
+    def _next(self, may_rest: bool) -> dict | None:
+        # between runs: the next one (numbered here, so a /train meanwhile is told the right number), _REST (constant
+        # training rests first), or None: done, no longer running
+        with self.lock:
+            nxt, self.pending = self.pending, None
+            if nxt is None:
+                if self._stop.is_set() or not self.continuous:
+                    self.running = False
+                    return None
+                if may_rest:
+                    self._wake.clear()
+                    return _REST
+                nxt = {"generations": None, "why": CONSTANT}
+            # halt and reset drop what is pending, so this was asked for after any stop: the stop is over
+            self._stop.clear()
+            self.run_seq += 1
+            return {**nxt, "run": self.run_seq}
 
     def _progress(self, text: str) -> None:
         self.progress = text
@@ -326,6 +371,8 @@ class Trainer:
         with self.lock:
             model = self.state.model
             settings, explicit, field = self._base()
+            resets = self.resets
+        stopped = self._stop.is_set
         n = len(model.flights)
         constant = why == CONSTANT
         seed = 7919 * run + 1000 * n + 1 if constant else None  # constant runs: new rooms every time
@@ -336,37 +383,50 @@ class Trainer:
         t0 = time.monotonic()
         with self._make_runner() as runner:
             r = train_model(model, settings, explicit, field, budget, progress=self._progress,
-                            should_stop=self._stop.is_set, runner=runner, seed=seed)
+                            should_stop=stopped, runner=runner, seed=seed)
             if r.accepted and not r.stopped and confirm > 0:
                 # a second check on rooms it has never seen: one lucky pass isn't enough
                 self._progress(f"run {run}: checking the winner again on {confirm} new rooms")
                 rng = random.Random(104729 * run + 7 * n + 3)
                 rooms = [rng.randrange(2 ** 31) for _ in range(confirm)]
-                now = evaluate(model, settings, rooms, budget["seconds"], field=field, runner=runner)
-                then = evaluate(model, tuned(settings, r.settings), rooms, budget["seconds"], field=field,
-                                runner=runner)
-                ok, why2 = decide(now, then)
-                r.episodes += 2 * confirm
-                if ok:
-                    r.reason += f"; confirmed on {confirm} more rooms"
+
+                def check(s: BotSettings) -> Score | None:
+                    # evaluate() runs its batch without a stop, so the runner is handed this run's; None once stopped
+                    sc = evaluate(model, s, rooms, budget["seconds"], field=field,
+                                  runner=lambda jobs, _=None: runner(jobs, stopped))
+                    return None if stopped() else sc
+
+                now = check(settings)
+                then = None if now is None else check(tuned(settings, r.settings))
+                if now is None or then is None:
+                    r.stopped = True
                 else:
-                    r.accepted, r.settings = False, dict(r.start)
-                    r.reason = (f"the best it found passed the safety check but not a second one on {confirm} new "
-                                f"rooms ({why2}): now {now.line()}; it {then.line()}")
+                    ok, why2 = decide(now, then)
+                    r.episodes += 2 * confirm
+                    if ok:
+                        r.reason += f"; confirmed on {confirm} more rooms"
+                    else:
+                        r.accepted, r.settings = False, dict(r.start)
+                        r.reason = (f"the best it found passed the safety check but not a second one on {confirm} "
+                                    f"new rooms ({why2}): now {now.line()}; it {then.line()}")
         took = round(time.monotonic() - t0, 1)
+        with self.lock:
+            if stopped() or self.resets != resets:
+                r.stopped = True  # a stop or a reset since it started: nothing from this run is used
+            changes = setting_changes(r.start, r.settings) if r.accepted and not r.stopped else []
+            if r.stopped:
+                self.last_run = {"run": run, "stopped": True, "took_s": took}
+            else:
+                self.state.trained_info = {**training_info(r, n), "run": run, "took_s": took, "where": self.host}
+                if r.accepted:
+                    self.state.trained.update(r.settings)
+                self._save()
+                self.last_run = {"run": run, "accepted": r.accepted, "reason": r.reason, "before": r.before.line(),
+                                 "after": r.after.line(), "candidate": r.candidate or {}, "changes": changes,
+                                 "took_s": took, "episodes": r.episodes, "constant": constant, "seed": seed}
         if r.stopped:
-            self.last_run = {"run": run, "stopped": True, "took_s": took}
             self.event("stopped", f"training run {run} stopped after {took:g} s: nothing changed", run=run)
             return
-        changes = setting_changes(r.start, r.settings) if r.accepted else []
-        with self.lock:
-            self.state.trained_info = {**training_info(r, n), "run": run, "took_s": took, "where": self.host}
-            if r.accepted:
-                self.state.trained.update(r.settings)
-            self._save()
-        self.last_run = {"run": run, "accepted": r.accepted, "reason": r.reason, "before": r.before.line(),
-                         "after": r.after.line(), "candidate": r.candidate or {}, "changes": changes, "took_s": took,
-                         "episodes": r.episodes, "constant": constant, "seed": seed}
         verdict = (f"USED ({r.reason}); from the next flight: " + (", ".join(changes) or "the same values")
                    if r.accepted else f"not used: {r.reason}")
         self.event("trained", f"training run {run} done in {took:g} s ({r.episodes} simulated explores). {verdict}",
@@ -376,15 +436,23 @@ class Trainer:
     def reset(self) -> dict:
         with self.lock:
             self.pending = None
-            self._stop.set()
+            self._stop.set()  # the run now ends, and nothing it finds is used (resets)
+            self.resets += 1
             path = self.data / STATE_NAME
             if path.exists():
                 path.replace(self.data / (STATE_NAME + ".bak"))
             self.state = LearnedState()
             self.last_run = {}
             self._save()
-        self.event("reset", "forgot the drone model and the trained settings (learned.json.bak keeps them)")
-        return {"state": self.state.to_dict()}
+            state = self.state.to_dict()
+            self.event("reset", "forgot the drone model and the trained settings (learned.json.bak keeps them)")
+            if self.continuous and self.running:
+                # constant training goes on, on the fresh model, as soon as the worker is done with the stopped run
+                self.pending = {"generations": None, "why": CONSTANT}
+                self._wake.set()
+            elif self.continuous:
+                self.start_training(why=CONSTANT)  # under the lock, like set_continuous
+        return {"state": state}
 
     def status(self) -> dict:
         with self.lock:
@@ -409,6 +477,7 @@ def make_server(trainer: Trainer, host: str, port: int, token: str) -> Threading
 
     class Handler(BaseHTTPRequestHandler):
         server_version = SERVICE
+        timeout = REQUEST_TIMEOUT_S
 
         def log_message(self, format: str, *args: object) -> None:
             pass
@@ -451,7 +520,9 @@ def make_server(trainer: Trainer, host: str, port: int, token: str) -> Threading
                 size = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 size = -1
-            if not 0 <= size <= MAX_BODY:
+            if size < 0:
+                return self._send(400, {"error": "bad Content-Length"})
+            if size > MAX_BODY:
                 return self._send(413, {"error": "too big"})
             try:
                 req = json.loads(self.rfile.read(size) or b"{}")

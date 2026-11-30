@@ -35,6 +35,8 @@ KEYS
   NORMAL mode keys act; INSERT mode (cursor in the prompt) types a command; AUTO means a mission is flying.
   ctrl+x   EMERGENCY STOP - works everywhere, even while typing.
            EDU: motors cut (the drone drops).  Simulator: sends `land` (the sim has no motor cut).
+           EDU: after it, no stick command goes out until the next takeoff, and a takeoff that was just starting
+           (or queued before it) is cancelled, never sent after the Stop.
   ctrl+l   urgent land: drops everything queued, then lands
   esc      (NORMAL) soft stop: cancel queued / automatic moves, hover      (in the prompt: leave it)
   i  :  /  start typing        tab or ->  accept suggestion       up/down  history
@@ -265,6 +267,8 @@ Phone camera (watch a live flight from outside, review it afterwards):
   dead-reckoned position, so you (or Claude, reviewing a run) can compare where it thought it was with where it was.
   The model never sees the pictures. A slow camera never holds the drone: a frame is skipped instead. [bot] camera_url
   keeps it (don't put a camera password there; a user:password@ URL typed in the console is masked in the logs).
+  A camera login is only ever sent to the camera itself, never on to an address the camera redirects to. Camera URLs
+  are shown and logged without their login, query or ;parameters, and so are the camera's error messages.
 
 Learning (it trains in simulation, and every real flight recalibrates the simulation):
     learn                     what it has learned: the drone's real speed, how far it slides after a stop, how often a
@@ -274,8 +278,12 @@ Learning (it trains in simulation, and every real flight recalibrates the simula
     learn auto on|off         on (default): after every real flight it recalibrates, then retrains by itself
     learn note <text>         add to the flight's record, e.g. `learn note touched the wall`
     learn flights             the recorded flights (logs/flights/), and which ones it has learned from
-    learn calibrate <file>    learn from one of them by hand
+    learn calibrate <file>    learn from one of them by hand (only flight records: any other file is refused, and
+                              nothing of it is read or sent)
     learn reset               forget it all and go back to the stock settings (keeps learned.json.bak)
+  `learn reset` and `learn calibrate` refuse while the drone is flying or a command runs. A recalibration or training
+  that finishes while the drone is up waits until it is down ("... once the drone is down"); `learn` then shows
+  "newer results are waiting". A `learn reset` during a training drops that training's result.
   How it works:
   1. Every real CoDrone EDU flight is recorded to logs/flights/flight-<time>.jsonl: the telemetry, plus every creep
      the bot flew (where the drone said it was, when the sticks centred, where it came to rest) and every turn.
@@ -293,14 +301,20 @@ Learning (it trains in simulation, and every real flight recalibrates the simula
      (25 cm/s so far, so 30 cm/s for now; 35 cm/s at most): its braking was only measured that fast. The simulator
      doesn't know about glass, cables or people.
   Everything learned is in logs/learned.json. Anything you set in config.toml [bot] wins over what training picks,
-  and training then leaves that setting alone. The simulator is only as good as the flights it was calibrated on,
-  so keep the first flights after a change short (explore 20, 1 m geofence) with someone next to the drone.
+  and training then leaves that setting alone. A damaged learned.json (or a damaged answer from the trainer) is
+  reported at start and the damaged values go back to the first-flight priors; measurements no drone could give are
+  ignored when calibrating. Whatever has been learned, the drone is never told it is faster than 300 cm/s or slower
+  than 30 cm/s at full stick, or that it coasts less than 0.05 s or more than 3 s. The simulator is only as good as
+  the flights it was calibrated on, so keep the first flights after a change short (explore 20, 1 m geofence) with
+  someone next to the drone.
   Training on another computer (here: bebian, which also runs the LLM): set trainer_url in config.toml [bot], e.g.
   trainer_url = "http://10.0.0.87:8765". Steps 2 and 3 then happen there, never on this computer: after landing
   the flight is sent to the trainer, which recalibrates and retrains with a much bigger budget (about 16,500
   explores, a 200-room safety check, then a second one on 400 rooms it has never seen; about 35 s on 12 cores). What
   it learned comes back and is used once the drone is on the ground. If the trainer can't be reached, the flight
-  waits in logs/flights/ and goes with the next one.
+  waits in logs/flights/ and goes with the next one. Only the training settings go to the trainer (never camera_url,
+  LLM or API settings). A trainer_url that answers with a redirect is an error: the token is not sent on. A `learn
+  stop` or `learn reset` during a run throws that run's result away; constant training keeps going after a reset.
     learn sync                send the trainer any flights it hasn't got, and fetch what it learned
     learn constant on|off     the trainer keeps training, one run after another on new simulated rooms (30 s rest
                               between; a new flight's run goes first; it stays on across restarts of the trainer).
@@ -312,10 +326,16 @@ Learning (it trains in simulation, and every real flight recalibrates the simula
 
 Live dashboard (a web page: the drone, the training on bebian, the LLM, a camera):
     scripts/install-dashboard.sh [camera] [fps]   run it as a user service on port 8780 (camera: /dev/video0 by
-                                            default, a phone camera URL, or "" for none; fps: 30 by default)
+                                            default, a phone camera URL, or "" to use [bot] camera_url; fps: 30)
+  A camera URL with a login (user:password@, or ?user=/pwd=/key=...) is refused on the command line, because the
+  service file and the process list would show it to everyone on the computer: put it in config.toml [bot]
+  camera_url and run scripts/install-dashboard.sh "" instead.
     python3 -m codrone_tui.dashboard        or run it by hand (--port, --camera, --camera-size, --camera-fps)
-  On this computer open http://127.0.0.1:8780/. From a phone or another computer use the link with the key in
-  ~/.config/codrone-tui/dashboard-url.txt (it opens once; the browser remembers it).
+  On this computer open http://127.0.0.1:8780/ (or localhost:8780). From a phone or another computer use the link
+  with the key in ~/.config/codrone-tui/dashboard-url.txt (it opens once; the browser remembers it). Without the key
+  it only answers to the address typed as 127.0.0.1, localhost or [::1], and other web pages can't use it: scripts
+  calling its /api/trainer/... buttons must send the header X-Codrone: 1. Through a proxy on this computer (nginx,
+  tailscale serve, ...) the key is always needed. The dashboard key must be at least 16 characters.
   It shows: a top-down map of the flight being recorded (the drone's own position, the bot's legs, what the front
   sensor hit, the geofence) and of any recorded flight (with replay); state, battery, height, front range, speed and
   the job running; the training on bebian (progress, the last result, settings stock / trained / in use, what real
@@ -330,9 +350,10 @@ Language model: local Ollama (default) or a hosted API with your key:
     llm key clear             forget it        ·   or set ANTHROPIC_API_KEY / OPENAI_API_KEY before starting
     llm use claude-sonnet-5-5 pick the model (anthropic default: claude-haiku-5-5, fast enough for live mode)
   Keys never go into config.toml, the console, the command history or logs/. `llm key <key>` typed inline also works
-  and is masked, but the dialog is better. [bot] settings: llm, api_model, api_url, api_key_env, live_record,
-  camera_url, camera_timeout_s, camera_every_s, motion (creep, steps, flow), creep_tick_cm, creep_cm_s, creep_brake_s,
-  explore_top_cm, min_battery.
+  and is masked, but the dialog is better. An API that answers with a redirect is an error: the key is not sent on
+  (point [bot] api_url at the new address if it is right). [bot] settings: llm, api_model, api_url, api_key_env,
+  live_record, camera_url, camera_timeout_s, camera_every_s, motion (creep, steps, flow), creep_tick_cm, creep_cm_s,
+  creep_brake_s, explore_top_cm, min_battery.
 
   Ollama, once per machine: install it, start `ollama serve` (or its service), then `ollama pull qwen3.5:9b`. On a slower
   computer pick a smaller model (`llm use <model>`, or [bot] model in config.toml). Without Ollama, `ask` still
@@ -367,6 +388,11 @@ EDU NOTES
   * Importing codrone_edu replaces asyncio.sleep with a browser-only version that crashes the UI; we undo that on import.
     The import itself takes ~1.7 s (numpy, Pillow), so it runs in the background while the UI comes up.
   * Serial writes are locked so telemetry polling and flight commands never interleave.
+  * A move the drone didn't take (its position unchanged, never "Moving") is sent again, up to 3 copies in all, and
+    only while its position can be read: a move is never multiplied. If it hovers through every copy the move fails
+    with "the drone did not take the ... move", and it isn't counted. Esc or ctrl+l while a move is starting sends no
+    further copy. A move can take ~0.2 s longer to start while position replies are being lost.
+  * A "no reading" from the bottom sensor is never taken as the height.
   * `flip` is refused below 50% battery (the library silently ignores it; we tell you).
 
 

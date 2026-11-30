@@ -24,6 +24,7 @@ from .world import element_boxes
 
 SOFT_COST = 10.0  # route cost per cell flown closer than the margin to something; detours are usually cheaper
 MIN_TURN_DEG = 2.0
+MIN_STICK_CM_S = 1.0  # a backend saying full stick flies slower than this can't be told any stick speed
 
 
 class NavError(BackendError):
@@ -97,6 +98,15 @@ class Navigator:
     def require_range(self) -> None:
         if not self.backend.has(Cap.RANGE):
             raise NavError(f"{self.backend.title} has no range sensor")
+
+    def stick_speed(self) -> float:
+        # The backend's speed at full stick, which every stick is worked out from. Nothing sane (0 once came from a
+        # damaged learned model) would make any speed asked for full stick, and hold it for ever.
+        v = self.backend.stick_cm_s
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= MIN_STICK_CM_S:
+            return float(v)
+        raise NavError(f"{self.backend.title} believes full stick flies {v!r} cm/s: no stick speed can be worked out "
+                       "from that (`learn status`, `learn reset`)")
 
     def inside_fence(self, x: float, y: float) -> bool:
         return math.hypot(x, y) <= self.s.geofence_cm + 1e-6
@@ -223,8 +233,9 @@ class Navigator:
         # centre. So the leg's length comes from the drone's own position sensor when it has one, the speed it shows
         # sets the hold time, and every stop -- fence, margin, approach -- is called early by the coast.
         s, b = self.s, self.backend
-        pitch = max(1, min(100, round(100.0 * s.creep_cm_s / max(1.0, b.stick_cm_s))))
-        cm_s = pitch * b.stick_cm_s / 100.0  # what the sticks should give
+        stick = self.stick_speed()
+        pitch = max(1, min(100, round(100.0 * s.creep_cm_s / stick)))
+        cm_s = pitch * stick / 100.0  # what the sticks should give
         ratio = 1.0  # how much faster than that it really goes, once the position sensor shows it
         tick = s.creep_tick_cm
         moved, limit = 0.0, math.inf  # limit: never past the closest hit seen on this creep (see forward())
@@ -332,6 +343,7 @@ class Navigator:
             raise
         finally:
             if moving:
+                failed = None  # sticks that couldn't be centred: never an end the caller flies on from
                 try:
                     b.stick(0, 0, 0, 0, 0.0)  # sticks centred: the drone brakes and holds
                     leg["t_centre"] = self.clock()
@@ -339,14 +351,23 @@ class Navigator:
                     leg["wait_s"] = wait
                     if wait > 0:
                         self.executor.sleep(b.stick_time(wait))
+                except Exception as exc:  # noqa: BLE001 - after an abort or crash, that one is on its way up
+                    # after a wall (Blocked) or the fence the bot turns away or replans and flies on, with the
+                    # pitch maybe still on: the failed centre goes up instead (the Blocked stays as its context)
+                    if outcome in ("done", "blocked", "fence"):
+                        outcome, failed = "aborted" if type(exc).__name__ == "Aborted" else "error", exc
+                else:
                     if track:
-                        resting[0] = True
-                        sync(moved + coast())  # where it came to rest
-                except Exception:  # noqa: BLE001 - an abort or crash is already on its way up
-                    pass
+                        try:
+                            resting[0] = True
+                            sync(moved + coast())  # where it came to rest
+                        except Exception:  # noqa: BLE001 - only the record and the pose miss it
+                            pass
                 leg.update(end=outcome, commanded_cm=round(commanded, 1), moved_cm=round(moved, 1),
                            ratio=round(ratio, 3), front=r.cm, front_kind=r.kind)
                 self._record("leg", leg)
+                if failed is not None:
+                    raise failed
 
     def look_sides(self, heading: float) -> None:
         # Up close the beam is narrower than the drone. Glancing to both sides covers the start of the next leg.
@@ -436,18 +457,39 @@ class Navigator:
         if z is not None and self.pose.z - z >= s.min_move_cm:
             self._vertical(Direction.DOWN, self.pose.z - z, speed)
 
-    def vertical_blocker(self, z_to: float) -> str | None:
-        # a field.toml element the drone would touch climbing or descending from here to z_to (nothing looks up or
-        # down, so the map is all there is to go by)
+    def vertical_blocker(self, z_to: float, at: tuple[float, float] | None = None) -> str | None:
+        # a field.toml element the drone would touch climbing or descending from its height to z_to, here or (at) over
+        # another spot (nothing looks up or down, so the map is all there is to go by)
         if not self.s.field_obstacles or self.field is None:
             return None
         p = self.pose
+        x, y = (p.x, p.y) if at is None else at
         lo, hi = sorted((p.z, z_to))
         for el in self.field.elements.values():
             for b in element_boxes(el):
-                if b.z0 - 5.0 <= hi and lo <= b.z1 + 5.0 and b.distance(p.x, p.y) < self.s.drone_radius_cm:
+                if b.z0 - 5.0 <= hi and lo <= b.z1 + 5.0 and b.distance(x, y) < self.s.drone_radius_cm:
                     return b.name
         return None
+
+    def vertical_room(self, at: tuple[float, float] | None = None) -> tuple[float, float]:
+        # (down, up): how far the drone can come down or climb from its height, here or over `at`, before
+        # vertical_blocker would name a field.toml element (inf: nothing in the way; 0, 0: within 5 cm of one now)
+        down = up = math.inf
+        if not self.s.field_obstacles or self.field is None:
+            return down, up
+        p = self.pose
+        x, y = (p.x, p.y) if at is None else at
+        for el in self.field.elements.values():
+            for b in element_boxes(el):
+                if b.distance(x, y) >= self.s.drone_radius_cm:
+                    continue
+                if b.z0 - 5.0 > p.z:
+                    up = min(up, b.z0 - 5.0 - p.z)
+                elif b.z1 + 5.0 < p.z:
+                    down = min(down, p.z - b.z1 - 5.0)
+                else:
+                    return 0.0, 0.0
+        return down, up
 
     def _replanned(self, x: float, y: float, why: str) -> None:
         self.stats["replans"] += 1
